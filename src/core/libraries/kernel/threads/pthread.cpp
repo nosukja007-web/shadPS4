@@ -359,10 +359,23 @@ int PS4_SYSV_ABI posix_pthread_create_name_np(PthreadT* thread, const PthreadAtt
     (*thread) = new_thread;
 
     /* Create thread */
-    new_thread->native_thr = std::make_unique<Core::NativeThread>(Core::NativeThread());
+    new_thread->native_thr = std::make_unique<Core::NativeThread>();
     int ret = new_thread->native_thr->Create(RunThread, new_thread);
 
-    ASSERT_MSG(ret == 0, "Failed to create thread with error {}", ret);
+    if (ret != 0) {
+        // Don't take the whole emulator down: undo the setup and let the game see EAGAIN,
+        // which is what pthread_create returns on real hardware when a thread can't be made.
+        LOG_ERROR(Kernel_Pthread, "Failed to create host thread for '{}' (error {}), returning EAGAIN",
+                  new_thread->name, ret);
+        (*thread) = nullptr;
+        thread_state->Unlink(curthread, new_thread);
+        {
+            std::scoped_lock lk{thread_state->thread_list_lock};
+            thread_state->FreeStack(&new_thread->attr);
+        }
+        thread_state->Free(curthread, new_thread);
+        return POSIX_EAGAIN;
+    }
 
     if (attr != nullptr && *attr != nullptr && (*attr)->cpuset != nullptr) {
         new_thread->SetAffinity((*attr)->cpuset);

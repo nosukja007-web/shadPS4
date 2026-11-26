@@ -3,6 +3,7 @@
 
 #include "common/alignment.h"
 #include "common/arch.h"
+#include "common/logging/log.h"
 #include "core/libraries/kernel/threads/pthread.h"
 #include "thread.h"
 #ifdef _WIN64
@@ -31,11 +32,29 @@ int NativeThread::Create(ThreadFunc func, void* arg) {
     pthread_t* pthr = reinterpret_cast<pthread_t*>(&native_handle);
     return pthread_create(pthr, nullptr, func, arg);
 #else
-    native_handle = CreateThread(nullptr, 0, func, arg, 0, nullptr);
-    if (native_handle == nullptr) {
-        return GetLastError();
+    // CreateThread can fail transiently (seen in Nioh after ~1 h: ERROR_ACCESS_DENIED from a
+    // single call on the guest main thread). Retry for up to ~1 s before reporting failure.
+    static constexpr int MaxAttempts = 20;
+    DWORD error = 0;
+    for (int attempt = 1; attempt <= MaxAttempts; ++attempt) {
+        // Start suspended so native_handle is stored before the thread can reach Exit().
+        native_handle = CreateThread(nullptr, 0, func, arg, CREATE_SUSPENDED, nullptr);
+        if (native_handle != nullptr) {
+            ResumeThread(native_handle);
+            if (attempt > 1) {
+                LOG_WARNING(Core, "CreateThread succeeded on attempt {} (last error {})", attempt,
+                            error);
+            }
+            return 0;
+        }
+        error = GetLastError();
+        DWORD handle_count = 0;
+        GetProcessHandleCount(GetCurrentProcess(), &handle_count);
+        LOG_ERROR(Core, "CreateThread failed (attempt {}/{}): error {}, process handles {}",
+                  attempt, MaxAttempts, error, handle_count);
+        Sleep(attempt < 5 ? 1 : 50);
     }
-    return 0;
+    return static_cast<int>(error == 0 ? ERROR_GEN_FAILURE : error);
 #endif
 }
 
@@ -47,7 +66,11 @@ void NativeThread::Exit() {
     tid = 0;
 
 #ifdef _WIN64
+    // Close our own handle before exiting; it was never closed before, so every guest thread
+    // that exited leaked a handle and kept its kernel thread object alive.
+    HANDLE handle = native_handle;
     native_handle = nullptr;
+    CloseHandle(handle);
     ExitThread(0);
 #else
     // Disable and free the signal stack.
