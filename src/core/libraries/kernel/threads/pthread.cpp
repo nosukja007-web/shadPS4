@@ -74,6 +74,9 @@ static void ExitThread() {
      * Kernel will do wakeup at the address, so joiner thread
      * will be resumed if it is sleeping at the address.
      */
+    // Once tid is TidTerminated the thread (and its stack) may be collected and reused, so take
+    // the native thread pointer first. Exit() moves off the guest stack before tearing down.
+    Core::NativeThread* native_thr = curthread->native_thr.get();
     {
         std::scoped_lock wait_lock{curthread->join_wait_mutex};
         curthread->tid.store(TidTerminated, std::memory_order_release);
@@ -81,7 +84,7 @@ static void ExitThread() {
     curthread->tid.notify_all();
     curthread->join_wait_cv.notify_all();
 
-    curthread->native_thr->Exit();
+    native_thr->Exit();
     UNREACHABLE();
     /* Never reach! */
 }

@@ -7,6 +7,7 @@
 #include "core/libraries/kernel/threads/pthread.h"
 #include "thread.h"
 #ifdef _WIN64
+#include <intrin.h>
 #include <windows.h>
 #include "common/ntapi.h"
 #else
@@ -18,10 +19,47 @@
 #endif
 #endif
 
+#ifdef _WIN64
+// Switches rsp to `sp` and calls `fn` there. Never returns.
+asm(R"(
+    .att_syntax prefix
+    .text
+    .globl shadps4_call_on_stack
+shadps4_call_on_stack:
+    movq %rcx, %rsp
+    andq $-16, %rsp
+    subq $32, %rsp
+    callq *%rdx
+    ud2
+)");
+extern "C" [[noreturn]] void shadps4_call_on_stack(void* sp, void (*fn)());
+#endif
+
 namespace Core {
 
 static constexpr u32 ORBIS_MXCSR = 0x9fc0;
 static constexpr u32 ORBIS_FPUCW = 0x037f;
+
+#ifdef _WIN64
+// Host stack of the current thread, recorded before it switches to its guest stack.
+static thread_local void* t_host_exit_sp = nullptr;
+static thread_local void* t_host_stack_base = nullptr;
+static thread_local void* t_host_stack_limit = nullptr;
+static thread_local HANDLE t_exit_handle = nullptr;
+
+[[noreturn]] static void ExitOnHostStack() {
+    // _runOnAnotherStack cleared the TEB stack bounds for the guest stack; put the host ones back
+    // so Windows' thread teardown sees a normal stack.
+    auto* tib = reinterpret_cast<NT_TIB*>(NtCurrentTeb());
+    tib->StackBase = t_host_stack_base;
+    tib->StackLimit = t_host_stack_limit;
+    if (t_exit_handle) {
+        CloseHandle(t_exit_handle);
+        t_exit_handle = nullptr;
+    }
+    ExitThread(0);
+}
+#endif
 
 NativeThread::NativeThread() : native_handle{0} {}
 
@@ -70,6 +108,15 @@ void NativeThread::Exit() {
     // that exited leaked a handle and kept its kernel thread object alive.
     HANDLE handle = native_handle;
     native_handle = nullptr;
+    if (t_host_exit_sp) {
+        // A guest pthread_exit gets here on the guest stack. Once tid is TidTerminated another
+        // thread may free that stack and hand it (memset to 0) to a new thread, while ExitThread
+        // is still running DLL thread-detach on it, often blocked on the loader lock. The
+        // zeroed frames then made the exiting thread return to address 0 (Nioh's
+        // KTGLCollisionUltWorker crashes). Run the teardown on this thread's own host stack.
+        t_exit_handle = handle;
+        shadps4_call_on_stack(t_host_exit_sp, ExitOnHostStack);
+    }
     CloseHandle(handle);
     ExitThread(0);
 #else
@@ -95,6 +142,15 @@ void NativeThread::Initialize() {
 #endif
 #if _WIN64
     tid = GetCurrentThreadId();
+    // Called from RunThread on the host stack before it switches to the guest stack: everything
+    // below our return address is free once the guest code runs, so Exit() can reuse it.
+    {
+        const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+        t_host_stack_base = tib->StackBase;
+        t_host_stack_limit = tib->StackLimit;
+        const auto ret_addr_slot = reinterpret_cast<uintptr_t>(_AddressOfReturnAddress());
+        t_host_exit_sp = reinterpret_cast<void*>((ret_addr_slot - 64) & ~uintptr_t{15});
+    }
 #else
     tid = (u64)pthread_self();
 
