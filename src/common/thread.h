@@ -49,4 +49,8 @@ public:
 
 std::string GetCurrentThreadName();
 
+/// Set by the host crash handler while it reports a fault, so thread-name lookups for the log
+/// skip guest fiber state that might itself be corrupt.
+extern thread_local bool g_in_crash_report;
+
 } // namespace Common

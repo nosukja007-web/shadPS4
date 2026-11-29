@@ -6,6 +6,9 @@
 #include "common/assert.h"
 #include "common/decoder.h"
 #include "common/signal_context.h"
+#include "common/singleton.h"
+#include "common/thread.h"
+#include "core/linker.h"
 #include "core/cpu_patches.h" // Windows static guest red-zone protection
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/threads/exception.h"
@@ -27,6 +30,56 @@ static constexpr DWORD MS_VC_EXCEPTION = 0x406D1388;
 namespace Core {
 
 #if defined(_WIN32)
+
+static bool IsReadable(const void* ptr, size_t size) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
+        return false;
+    }
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) {
+        return false;
+    }
+    const auto end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    return reinterpret_cast<uintptr_t>(ptr) + size <= end;
+}
+
+static std::string DescribeAddress(u64 addr) {
+    if (auto* module = Common::Singleton<Core::Linker>::Instance()->FindByAddress(addr)) {
+        return fmt::format("{:#x} ({}+{:#x})", addr, module->name,
+                           addr - module->GetBaseAddress());
+    }
+    return fmt::format("{:#x}", addr);
+}
+
+// Extra context for an unhandled exception so a crash in guest code can be traced to a function.
+static void LogUnhandledExceptionDetails(const EXCEPTION_POINTERS* pExp) {
+    if (!pExp || !pExp->ExceptionRecord || !pExp->ContextRecord) {
+        return;
+    }
+    const auto* rec = pExp->ExceptionRecord;
+    const auto* ctx = pExp->ContextRecord;
+    if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2) {
+        const auto kind = rec->ExceptionInformation[0];
+        LOG_CRITICAL(Debug, "  access violation: {} address {:#x}",
+                     kind == 0 ? "read" : (kind == 1 ? "write" : "execute"),
+                     rec->ExceptionInformation[1]);
+    }
+    LOG_CRITICAL(Debug, "  rip={} rsp={:#x} rbp={:#x}", DescribeAddress(ctx->Rip), ctx->Rsp,
+                 ctx->Rbp);
+    LOG_CRITICAL(Debug, "  rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x}", ctx->Rax,
+                 ctx->Rbx, ctx->Rcx, ctx->Rdx, ctx->Rsi, ctx->Rdi);
+    LOG_CRITICAL(Debug,
+                 "  r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
+                 ctx->R8, ctx->R9, ctx->R10, ctx->R11, ctx->R12, ctx->R13, ctx->R14, ctx->R15);
+    // Top of stack: after a call through a null/bad pointer, [rsp] is the caller's return address.
+    const auto* stack = reinterpret_cast<const u64*>(ctx->Rsp);
+    for (int i = 0; i < 8; ++i) {
+        if (!IsReadable(stack + i, sizeof(u64))) {
+            break;
+        }
+        LOG_CRITICAL(Debug, "  [rsp+{:#x}] = {}", i * 8, DescribeAddress(stack[i]));
+    }
+}
 
 static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
     using namespace Libraries::Kernel;
@@ -142,8 +195,19 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
     const bool report_unhandled =
         use_static_windows_guest_red_zone_protection ? static_protection_exception : true;
     if (report_unhandled) {
+        // A fault while reporting a fault (e.g. in the logger) used to recurse until the stack
+        // cookie check killed the process without any log or WER report. Report once per thread.
+        static thread_local int report_depth = 0;
+        if (report_depth > 0) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        ++report_depth;
+        Common::g_in_crash_report = true;
         LOG_CRITICAL(Debug, "Unhandled Exception code {:#x} at {}", code, address);
+        LogUnhandledExceptionDetails(pExp);
         Common::Singleton<Core::Emulator>::Instance()->Shutdown();
+        Common::g_in_crash_report = false;
+        --report_depth;
     }
 
     return EXCEPTION_CONTINUE_SEARCH;

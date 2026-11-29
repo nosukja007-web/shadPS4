@@ -298,12 +298,23 @@ void AccurateTimer::End() {
         target_interval - std::chrono::duration_cast<std::chrono::nanoseconds>(now - start_time);
 }
 
+thread_local bool g_in_crash_report = false;
+
 std::string GetCurrentThreadName() {
     using namespace Libraries::Kernel;
+    if (g_in_crash_report && g_curthread) {
+        return g_curthread->name;
+    }
     if (g_curthread && !g_curthread->name.empty()) {
-        if (g_curthread->tcb->tcb_fiber) {
-            return fmt::format("{}@@{}", g_curthread->name,
-                               g_curthread->tcb->tcb_fiber->current_fiber->name);
+        // This runs inside the crash handler too, so it must never fault: the fiber context can
+        // be mid-switch (current_fiber cleared) when a log line is written.
+        const auto* tcb = g_curthread->tcb;
+        const auto* fiber_ctx = tcb ? tcb->tcb_fiber : nullptr;
+        const auto* fiber = fiber_ctx ? fiber_ctx->current_fiber : nullptr;
+        if (fiber) {
+            const std::string_view fiber_name{fiber->name,
+                                              strnlen(fiber->name, sizeof(fiber->name))};
+            return fmt::format("{}@@{}", g_curthread->name, fiber_name);
         }
         return g_curthread->name;
     }
