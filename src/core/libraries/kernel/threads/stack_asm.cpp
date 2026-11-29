@@ -7,9 +7,16 @@ asm(".att_syntax prefix");
 
 #if defined(__x86_64__)
 
+// Guest code is entered with every callee-saved register (rbx, rbp, r12-r15) zeroed, like a
+// FreeBSD thread entry. Leaving host values in them (on Windows r14/r15 held the host TEB stack
+// bounds) lets guest code that reads an uninitialized callee-saved register pick up a host
+// pointer. Dragon Ball FighterZ's save-load thread passes r14 to sceSaveDataUmount after a
+// failed mount: on hardware that is NULL (-> parameter error), here it was the host stack top
+// and the strlen in Umount faulted.
 asm(R"(
 .global _runOnAnotherStack
 _runOnAnotherStack:
+  pushq %rbx
   pushq %r12
   pushq %r13
 )");
@@ -37,8 +44,22 @@ asm(R"(
   movq %rsp, %r12
   movq %rbp, %r13
   movq %rdx, %rsp
-  movq %rdx, %rbp
+  # keep our state on the new stack (32 bytes, alignment unchanged) so the registers can be cleared
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  xorl %ebx, %ebx
+  xorl %ebp, %ebp
+  xorl %r12d, %r12d
+  xorl %r13d, %r13d
+  xorl %r14d, %r14d
+  xorl %r15d, %r15d
   callq *%rsi
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
   movq %r13, %rbp
   movq %r12, %rsp
 )");
@@ -58,6 +79,7 @@ asm(R"(
 asm(R"(
   popq %r13
   popq %r12
+  popq %rbx
   ret
 )");
 
