@@ -953,6 +953,8 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/file_sys/fs.h
          src/core/file_sys/ifile.cpp
          src/core/file_sys/ifile.h
+         src/core/file_sys/backends/font_fallback.cpp
+         src/core/file_sys/backends/font_fallback.h
          src/core/file_sys/backends/host_fs.cpp
          src/core/file_sys/backends/host_fs.h
          src/core/file_sys/backends/zarchive_fs.cpp

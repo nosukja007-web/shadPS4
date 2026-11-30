@@ -160,6 +160,23 @@ void MntPoints::Mount(const std::filesystem::path& host_folder, const std::strin
     LOG_INFO(Kernel_Fs, "Mounted '{}' -> '{}'", guest_folder_sanitized, host_folder.string());
 }
 
+void MntPoints::AddFallbackBackend(const std::string& guest_folder,
+                                   std::shared_ptr<IBackend> backend) {
+    if (!backend) {
+        return;
+    }
+    std::scoped_lock lock{m_mutex};
+    const auto guest_folder_sanitized = RemoveTrailingSlashes(guest_folder);
+    for (auto& pair : m_mnt_pairs) {
+        if (pair.mount == guest_folder_sanitized) {
+            pair.backends.push_back(std::move(backend));
+            LOG_INFO(Kernel_Fs, "Added fallback backend '{}' to '{}'",
+                     pair.backends.back()->RootPath().string(), guest_folder_sanitized);
+            return;
+        }
+    }
+}
+
 void MntPoints::Unmount(const std::string& guest_folder) {
     std::scoped_lock lock{m_mutex};
     const auto guest_folder_sanitized = RemoveTrailingSlashes(guest_folder);

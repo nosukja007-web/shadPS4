@@ -35,6 +35,7 @@
 #include "core/emulator_state.h"
 #include "core/file_format/psf.h"
 #include "core/file_format/trp.h"
+#include "core/file_sys/backends/font_fallback.h"
 #include "core/file_sys/fs.h"
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/libs.h"
@@ -666,8 +667,14 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
         mnt->Mount(mount_pair.first, mount_pair.second);
     }
 
+    // Fonts that were not dumped are served from host fonts of the same script.
+    if (auto fallback = Core::FileSys::FontFallbackBackend::Create()) {
+        mnt->AddFallbackBackend("/" + std::string{sandbox_root} + "/common/font", fallback);
+        mnt->AddFallbackBackend(guest_font_dir, fallback);
+    }
+
     if (std::filesystem::is_empty(host_font_dir) || std::filesystem::is_empty(host_font2_dir)) {
-        LOG_WARNING(Loader, "No dumped system fonts, expect missing text or instability");
+        LOG_WARNING(Loader, "No dumped system fonts, missing ones fall back to host fonts");
     }
 
     auto env_max = std::min<u64>(env_vars.size(), 63);
