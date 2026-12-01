@@ -173,8 +173,12 @@ private:
     std::array<ImageBinding, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
     ImageBinding db_desc;
 
-    boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> image_infos;
-    boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffer_infos;
+    // Shared by every stage of a draw (images, per-mip storage arrays and samplers), so it needs
+    // room for several stages; pointers into it must stay stable, hence the fixed capacity.
+    static constexpr size_t MaxImageInfos = Shader::NUM_IMAGES * 4;
+    static constexpr size_t MaxBufferInfos = Shader::NUM_BUFFERS * 4;
+    boost::container::static_vector<vk::DescriptorImageInfo, MaxImageInfos> image_infos;
+    boost::container::static_vector<vk::DescriptorBufferInfo, MaxBufferInfos> buffer_infos;
 
     struct BoundBuffer {
         const VideoCore::Buffer* buffer;

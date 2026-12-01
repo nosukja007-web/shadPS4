@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <bit>
 #include <unordered_map>
 #include <boost/container/flat_map.hpp>
 #include <queue>
@@ -508,6 +509,244 @@ static bool IsAllowedOffsetInstruction(const IR::Inst* inst) {
     }
 }
 
+// Loads the 32-bit pattern of a value (immediate or computable) into reg.
+static bool LoadOperand(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& pass_info,
+                        const IR::Value& value) {
+    if (value.IsImmediate()) {
+        const u32 bits = value.Type() == IR::Type::F32 ? std::bit_cast<u32>(value.F32())
+                         : value.Type() == IR::Type::U1 ? static_cast<u32>(value.U1())
+                                                        : value.U32();
+        c.mov(reg, bits);
+        return true;
+    }
+    return ComputeOffset(c, reg, pass_info, value);
+}
+
+// Evaluates an U1 value (0 or 1) into reg.
+static bool ComputeCondition(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& pass_info,
+                             const IR::Value& cond) {
+    if (cond.IsImmediate()) {
+        c.mov(reg, cond.U1() ? 1 : 0);
+        return true;
+    }
+    IR::Inst* inst = cond.Inst();
+    const auto op = inst->GetOpcode();
+    switch (op) {
+    case IR::Opcode::LogicalNot:
+        ABORT_ON_FAILURE(ComputeCondition(c, reg, pass_info, inst->Arg(0)));
+        c.xor_(reg, 1);
+        return true;
+    case IR::Opcode::LogicalAnd:
+    case IR::Opcode::LogicalOr:
+        ABORT_ON_FAILURE(ComputeCondition(c, reg, pass_info, inst->Arg(0)));
+        c.push(reg.cvt64());
+        POP_ABORT_ON_FAILURE(ComputeCondition(c, reg, pass_info, inst->Arg(1)));
+        if (op == IR::Opcode::LogicalAnd) {
+            c.and_(reg, dword[rsp]);
+        } else {
+            c.or_(reg, dword[rsp]);
+        }
+        c.add(rsp, 8);
+        return true;
+    default:
+        break;
+    }
+    // Binary comparisons: reg = lhs, ecx = rhs.
+    const auto load_pair = [&]() -> bool {
+        ABORT_ON_FAILURE(LoadOperand(c, reg, pass_info, inst->Arg(0)));
+        c.push(reg.cvt64());
+        POP_ABORT_ON_FAILURE(LoadOperand(c, reg, pass_info, inst->Arg(1)));
+        c.mov(ecx, reg);
+        c.mov(reg, dword[rsp]);
+        c.add(rsp, 8);
+        return true;
+    };
+    const auto int_cmp = [&](auto&& setcc) -> bool {
+        ABORT_ON_FAILURE(load_pair());
+        c.cmp(reg, ecx);
+        setcc(dl);
+        c.movzx(reg, dl);
+        return true;
+    };
+    // Floats: ucomiss sets ZF/PF/CF; PF=1 means unordered (NaN).
+    const auto fp_cmp = [&](bool swap, bool ordered, auto&& setcc) -> bool {
+        ABORT_ON_FAILURE(load_pair());
+        c.movd(xmm0, swap ? ecx : reg);
+        c.movd(xmm1, swap ? reg : ecx);
+        c.ucomiss(xmm0, xmm1);
+        setcc(dl);
+        if (ordered) {
+            c.setnp(cl);
+            c.and_(dl, cl);
+        } else {
+            c.setp(cl);
+            c.or_(dl, cl);
+        }
+        c.movzx(reg, dl);
+        return true;
+    };
+    using R8 = const Xbyak::Reg8&;
+    switch (op) {
+    case IR::Opcode::IEqual32:
+        return int_cmp([&](R8 r) { c.sete(r); });
+    case IR::Opcode::INotEqual32:
+        return int_cmp([&](R8 r) { c.setne(r); });
+    case IR::Opcode::SLessThan32:
+        return int_cmp([&](R8 r) { c.setl(r); });
+    case IR::Opcode::ULessThan32:
+        return int_cmp([&](R8 r) { c.setb(r); });
+    case IR::Opcode::SLessThanEqual32:
+        return int_cmp([&](R8 r) { c.setle(r); });
+    case IR::Opcode::ULessThanEqual32:
+        return int_cmp([&](R8 r) { c.setbe(r); });
+    case IR::Opcode::SGreaterThan32:
+        return int_cmp([&](R8 r) { c.setg(r); });
+    case IR::Opcode::UGreaterThan32:
+        return int_cmp([&](R8 r) { c.seta(r); });
+    case IR::Opcode::SGreaterThanEqual32:
+        return int_cmp([&](R8 r) { c.setge(r); });
+    case IR::Opcode::UGreaterThanEqual32:
+        return int_cmp([&](R8 r) { c.setae(r); });
+    // For the ordered forms the parity check removes NaN; ZF/CF are also set when unordered,
+    // which is what the unordered forms want.
+    case IR::Opcode::FPOrdEqual32:
+        return fp_cmp(false, true, [&](R8 r) { c.sete(r); });
+    case IR::Opcode::FPUnordEqual32:
+        return fp_cmp(false, false, [&](R8 r) { c.sete(r); });
+    case IR::Opcode::FPOrdNotEqual32:
+        return fp_cmp(false, true, [&](R8 r) { c.setne(r); });
+    case IR::Opcode::FPUnordNotEqual32:
+        return fp_cmp(false, false, [&](R8 r) { c.setne(r); });
+    case IR::Opcode::FPOrdLessThan32: // a < b  <=>  b > a
+        return fp_cmp(true, true, [&](R8 r) { c.seta(r); });
+    case IR::Opcode::FPOrdGreaterThan32:
+        return fp_cmp(false, true, [&](R8 r) { c.seta(r); });
+    case IR::Opcode::FPOrdLessThanEqual32:
+        return fp_cmp(true, true, [&](R8 r) { c.setae(r); });
+    case IR::Opcode::FPOrdGreaterThanEqual32:
+        return fp_cmp(false, true, [&](R8 r) { c.setae(r); });
+    default:
+        LOG_ERROR(Render_Recompiler, "Unexpected condition for offset computation, {}",
+                  magic_enum::enum_name(op));
+        return false;
+    }
+}
+
+// Float math on 32-bit patterns (some games derive descriptor indices from float constants).
+static bool EmitComputeOffsetFloat(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& pass_info,
+                                   IR::Inst* inst) {
+    const auto op = inst->GetOpcode();
+    const auto binary = [&](auto&& emit) -> bool {
+        ABORT_ON_FAILURE(LoadOperand(c, reg, pass_info, inst->Arg(0)));
+        c.push(reg.cvt64());
+        POP_ABORT_ON_FAILURE(LoadOperand(c, reg, pass_info, inst->Arg(1)));
+        c.movd(xmm1, reg);
+        c.movd(xmm0, dword[rsp]);
+        c.add(rsp, 8);
+        emit();
+        c.movd(reg, xmm0);
+        return true;
+    };
+    switch (op) {
+    case IR::Opcode::FPAdd32:
+        return binary([&] { c.addss(xmm0, xmm1); });
+    case IR::Opcode::FPSub32:
+        return binary([&] { c.subss(xmm0, xmm1); });
+    case IR::Opcode::FPMul32:
+        return binary([&] { c.mulss(xmm0, xmm1); });
+    case IR::Opcode::FPMin32:
+        return binary([&] { c.minss(xmm0, xmm1); });
+    case IR::Opcode::FPMax32:
+        return binary([&] { c.maxss(xmm0, xmm1); });
+    default:
+        break;
+    }
+    if (op == IR::Opcode::FPFma32 || op == IR::Opcode::FPClamp32) {
+        ABORT_ON_FAILURE(LoadOperand(c, reg, pass_info, inst->Arg(0)));
+        c.push(reg.cvt64());
+        POP_ABORT_ON_FAILURE(LoadOperand(c, reg, pass_info, inst->Arg(1)));
+        c.push(reg.cvt64());
+        if (!LoadOperand(c, reg, pass_info, inst->Arg(2))) {
+            c.add(rsp, 16);
+            return false;
+        }
+        c.movd(xmm2, reg);
+        c.movd(xmm1, dword[rsp]);
+        c.movd(xmm0, dword[rsp + 8]);
+        c.add(rsp, 16);
+        if (op == IR::Opcode::FPFma32) {
+            c.mulss(xmm0, xmm1);
+            c.addss(xmm0, xmm2);
+        } else {
+            c.maxss(xmm0, xmm1);
+            c.minss(xmm0, xmm2);
+        }
+        c.movd(reg, xmm0);
+        return true;
+    }
+    ABORT_ON_FAILURE(LoadOperand(c, reg, pass_info, inst->Arg(0)));
+    switch (op) {
+    case IR::Opcode::FPNeg32:
+        c.xor_(reg, 0x80000000);
+        return true;
+    case IR::Opcode::FPAbs32:
+        c.and_(reg, 0x7FFFFFFF);
+        return true;
+    case IR::Opcode::FPSaturate32:
+        c.movd(xmm0, reg);
+        c.xorps(xmm1, xmm1);
+        c.maxss(xmm0, xmm1);
+        c.mov(ecx, 0x3F800000);
+        c.movd(xmm1, ecx);
+        c.minss(xmm0, xmm1);
+        c.movd(reg, xmm0);
+        return true;
+    case IR::Opcode::FPFloor32:
+    case IR::Opcode::FPTrunc32:
+        c.movd(xmm0, reg);
+        c.roundss(xmm0, xmm0, op == IR::Opcode::FPFloor32 ? 1 : 3);
+        c.movd(reg, xmm0);
+        return true;
+    case IR::Opcode::ConvertS32F32:
+        c.movd(xmm0, reg);
+        c.cvttss2si(reg, xmm0);
+        return true;
+    case IR::Opcode::ConvertU32F32:
+        c.movd(xmm0, reg);
+        c.cvttss2si(reg.cvt64(), xmm0);
+        c.mov(reg, reg);
+        return true;
+    case IR::Opcode::ConvertF32S32:
+        c.cvtsi2ss(xmm0, reg);
+        c.movd(reg, xmm0);
+        return true;
+    case IR::Opcode::ConvertF32U32:
+        c.mov(reg, reg);
+        c.cvtsi2ss(xmm0, reg.cvt64());
+        c.movd(reg, xmm0);
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool EmitComputeOffsetSelect(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg,
+                                    PassInfo& pass_info, IR::Inst* inst) {
+    ABORT_ON_FAILURE(ComputeCondition(c, reg, pass_info, inst->Arg(0)));
+    c.push(reg.cvt64());
+    POP_ABORT_ON_FAILURE(LoadOperand(c, reg, pass_info, inst->Arg(1)));
+    c.push(reg.cvt64());
+    if (!LoadOperand(c, reg, pass_info, inst->Arg(2))) {
+        c.add(rsp, 16);
+        return false;
+    }
+    c.mov(ecx, dword[rsp]);          // true value
+    c.cmp(dword[rsp + 8], 0);        // condition
+    c.cmovne(reg, ecx);
+    c.add(rsp, 16);
+    return true;
+}
+
 static bool ComputeOffset(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& pass_info,
                           const IR::Value& off_dw) {
     ASSERT(reg != ecx && reg != edx);
@@ -559,10 +798,54 @@ static bool ComputeOffset(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& p
     case IR::Opcode::BitFieldUExtract:
         ABORT_ON_FAILURE(EmitComputeOffsetBitFieldUExtract(c, reg, pass_info, inst));
         return true;
-    default:
-        LOG_ERROR(Render_Recompiler, "Unexpected instruction for offset computation, {}",
-                  magic_enum::enum_name(inst->GetOpcode()));
+    case IR::Opcode::FPAdd32:
+    case IR::Opcode::FPSub32:
+    case IR::Opcode::FPMul32:
+    case IR::Opcode::FPMin32:
+    case IR::Opcode::FPMax32:
+    case IR::Opcode::FPFma32:
+    case IR::Opcode::FPClamp32:
+    case IR::Opcode::FPNeg32:
+    case IR::Opcode::FPAbs32:
+    case IR::Opcode::FPSaturate32:
+    case IR::Opcode::FPFloor32:
+    case IR::Opcode::FPTrunc32:
+    case IR::Opcode::ConvertS32F32:
+    case IR::Opcode::ConvertU32F32:
+    case IR::Opcode::ConvertF32S32:
+    case IR::Opcode::ConvertF32U32:
+        ABORT_ON_FAILURE(EmitComputeOffsetFloat(c, reg, pass_info, inst));
+        return true;
+    case IR::Opcode::SelectU32:
+    case IR::Opcode::SelectF32:
+        ABORT_ON_FAILURE(EmitComputeOffsetSelect(c, reg, pass_info, inst));
+        return true;
+    case IR::Opcode::BitCastU32F32:
+    case IR::Opcode::BitCastF32U32:
+    case IR::Opcode::ReadFirstLane:
+    case IR::Opcode::ReadLane: {
+        // Bit casts and v_readfirstlane/v_readlane of a value the walker can compute are that
+        // value: SRT offsets are uniform (e.g. Horizon Zero Dawn moves them through a VGPR).
+        const IR::Value src = inst->Arg(0);
+        if (src.IsImmediate()) {
+            c.mov(reg, src.U32());
+            return true;
+        }
+        ABORT_ON_FAILURE(ComputeOffset(c, reg, pass_info, src));
+        return true;
+    }
+    default: {
+        std::string args;
+        for (size_t i = 0; i < inst->NumArgs(); ++i) {
+            const IR::Value a = inst->Arg(i);
+            args += a.IsImmediate()
+                        ? std::string{" imm"}
+                        : fmt::format(" {}", magic_enum::enum_name(a.TryInst()->GetOpcode()));
+        }
+        LOG_ERROR(Render_Recompiler, "Unexpected instruction for offset computation, {} (args:{})",
+                  magic_enum::enum_name(inst->GetOpcode()), args);
         return false;
+    }
     }
 }
 

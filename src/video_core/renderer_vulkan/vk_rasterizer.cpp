@@ -1550,17 +1550,32 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
 void Rasterizer::SyncShaderCode(VAddr code_addr) {
     // Some games (e.g. Horizon Zero Dawn) copy shader programs into place with the GPU (DMA).
     // Without precise readbacks guest memory still holds the old bytes, so the recompiler would
-    // parse stale code (no header, bogus binary info) and assert. If the start of the program
-    // was written by the GPU, flush it back first; the window covers the binary info search.
+    // parse stale code and assert. Flush GPU-written program bytes back first.
     constexpr u64 ProbeSize = 256;
-    constexpr u64 SyncSize = 64_KB;
+    constexpr u64 MaxCodeSize = 64_KB;
     if (code_addr == 0 || !IsMapped(code_addr, ProbeSize)) {
         return;
     }
+    u64 size = ProbeSize;
     if (!buffer_cache.IsRegionGpuModified(code_addr, ProbeSize)) {
-        return;
+        // The start is current; check the rest of the program as described by its header.
+        const auto* code = reinterpret_cast<const u32*>(code_addr);
+        if (code[0] != AmdGpu::TokenMovVccHi) {
+            return;
+        }
+        const u64 info_off = (static_cast<u64>(code[1]) + 1) * 2 * sizeof(u32);
+        if (info_off + sizeof(AmdGpu::BinaryInfo) > MaxCodeSize) {
+            return;
+        }
+        const auto* info = reinterpret_cast<const AmdGpu::BinaryInfo*>(code_addr + info_off);
+        const u64 code_size = info->Valid() ? std::min<u64>(info->length, MaxCodeSize) : 0;
+        size = std::max<u64>(code_size, info_off + sizeof(AmdGpu::BinaryInfo));
+        if (!IsMapped(code_addr, size) || !buffer_cache.IsRegionGpuModified(code_addr, size)) {
+            return;
+        }
+    } else {
+        size = IsMapped(code_addr, MaxCodeSize) ? MaxCodeSize : ProbeSize;
     }
-    const u64 size = IsMapped(code_addr, SyncSize) ? SyncSize : ProbeSize;
     buffer_cache.ReadMemory(code_addr, size, false, false, /*assume_locks=*/true);
 }
 
