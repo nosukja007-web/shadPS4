@@ -448,6 +448,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     set_writes.clear();
     buffer_infos.clear();
     image_infos.clear();
+    snapshot_used = 0;
 
     bool uses_dma = false;
 
@@ -784,9 +785,46 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     return true;
 }
 
+std::pair<const VideoCore::Buffer*, u64> Rasterizer::SnapshotBuffer(const VideoCore::Buffer* src,
+                                                                    u64 src_offset, u64 size) {
+    constexpr u64 SnapshotSize = 64_MB;
+    if (size > SnapshotSize) {
+        LOG_WARNING(Render_Vulkan, "Overlapping buffer read of {:#x} bytes too large to snapshot",
+                    size);
+        return {src, src_offset};
+    }
+    if (!snapshot_buffer) {
+        snapshot_buffer = std::make_unique<VideoCore::Buffer>(
+            instance, 0, SnapshotSize, VideoCore::MemoryType::DeviceLocal, "Overlap Snapshot");
+    }
+    const u64 align = std::max<u64>(instance.StorageMinAlignment(), 256);
+    if (snapshot_used + size > SnapshotSize) {
+        snapshot_used = 0; // Reuse is ordered by the runtime's buffer barriers.
+    }
+    const u64 dst_offset = snapshot_used;
+    snapshot_used = Common::AlignUp(snapshot_used + size, align);
+    const vk::BufferCopy copy{.srcOffset = src_offset, .dstOffset = dst_offset, .size = size};
+    runtime.CopyBuffer(src, snapshot_buffer.get(), std::span{&copy, 1});
+    return {snapshot_buffer.get(), dst_offset};
+}
+
 void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data) {
     const u64 alignment = instance.StorageMinAlignment();
+    // Ranges this stage writes through buffer bindings. A read-only binding that overlaps one of
+    // them at a different base is an overlapping move (e.g. Horizon Zero Dawn compacts its
+    // texture pool with a compute "memmove" by a few KB). GCN runs such dispatches in order so
+    // every element is read before it is overwritten; Vulkan gives no such order, so the read side
+    // gets a snapshot copy taken before the dispatch.
+    boost::container::small_vector<std::pair<VAddr, u64>, 8> written_ranges;
+    for (const auto& desc : stage.buffers) {
+        if (desc.is_written && desc.buffer_type == Shader::BufferType::Guest) {
+            const auto vs = desc.GetSharp(stage);
+            if (vs.base_address != 0 && vs.GetSize() != 0) {
+                written_ranges.emplace_back(vs.base_address, vs.GetSize());
+            }
+        }
+    }
     for (const auto& desc : stage.buffers) {
         const auto src_access =
             vk::AccessFlagBits2::eShaderRead |
@@ -857,8 +895,28 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 if (desc.is_formatted) {
                     flags |= VideoCore::ObtainBufferFlags::IsTexelBuffer;
                 }
-                const auto [buffer, offset] =
-                    buffer_cache.ObtainBuffer(vsharp.base_address, size, flags);
+                if (VideoCore::Watch::Enabled()) {
+                    if (const VAddr wb = VideoCore::Watch::Hit(vsharp.base_address, size)) {
+                        VideoCore::Watch::Log(desc.is_written ? "bind_buffer_rw" : "bind_buffer_ro",
+                                              wb, "shader {:#x} stage={} [{:#x},+{:#x}) fmt={} stride={} dfmt={} nfmt={}",
+                                              stage.pgm_hash, magic_enum::enum_name(stage.hw_stage),
+                                              vsharp.base_address, size, desc.is_formatted,
+                                              vsharp.GetStride(),
+                                              magic_enum::enum_name(vsharp.GetDataFmt()),
+                                              magic_enum::enum_name(vsharp.GetNumberFmt()));
+                    }
+                }
+                auto [buffer, offset] = buffer_cache.ObtainBuffer(vsharp.base_address, size, flags);
+                if (!desc.is_written && !written_ranges.empty()) {
+                    const bool overlaps = std::ranges::any_of(written_ranges, [&](const auto& w) {
+                        return w.first != vsharp.base_address &&
+                               w.first < vsharp.base_address + size &&
+                               vsharp.base_address < w.first + w.second;
+                    });
+                    if (overlaps) {
+                        std::tie(buffer, offset) = SnapshotBuffer(buffer, offset, size);
+                    }
+                }
                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
                 const u64 adjust = offset - offset_aligned;
                 if (adjust % 4 != 0) {

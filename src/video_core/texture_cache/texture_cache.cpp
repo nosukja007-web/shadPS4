@@ -1098,6 +1098,23 @@ void TextureCache::RefreshImage(Image& image) {
 
     scheduler.EndRendering();
 
+    if (image.info.props.is_volume) {
+        const auto* p = reinterpret_cast<const u64*>(image.info.guest_address);
+        u64 nonzero = 0;
+        for (u64 i = 0; i < image.info.guest_size / 8; ++i) {
+            nonzero += p[i] != 0;
+        }
+        u32 gpu_pages = 0, cpu_pages = 0;
+        for (u64 off = 0; off < image.info.guest_size; off += 4_KB) {
+            gpu_pages += buffer_cache.IsRegionGpuModified(image.info.guest_address + off, 4_KB);
+            cpu_pages += buffer_cache.IsRegionCpuModified(image.info.guest_address + off, 4_KB);
+        }
+        LOG_INFO(Render_Vulkan,
+                 "Volume upload {:#x} size={:#x} {}x{}x{} gpu_pages={} cpu_pages={} of {} cpu_nonzero_qwords={}",
+                 image.info.guest_address, image.info.guest_size, image.info.size.width,
+                 image.info.size.height, image.info.size.depth, gpu_pages, cpu_pages,
+                 image.info.guest_size / 4_KB, nonzero);
+    }
     const auto [in_buffer, in_offset] =
         buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);
     const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, image.info);
@@ -1133,6 +1150,13 @@ void TextureCache::RegisterImage(ImageId image_id) {
     image.flags |= ImageFlagBits::Registered;
     if (const VAddr wb = WatchImage(image)) {
         Watch::Log("create", wb, "{}", WatchDesc(image));
+    }
+    if (image.info.props.is_volume) {
+        LOG_INFO(Render_Vulkan, "Volume image {:#x} size={:#x} {}x{}x{} fmt={} tile={} gpu_mod={}",
+                 image.info.guest_address, image.info.guest_size, image.info.size.width,
+                 image.info.size.height, image.info.size.depth,
+                 vk::to_string(image.info.pixel_format), static_cast<u32>(image.info.tile_mode),
+                 buffer_cache.IsRegionGpuModified(image.info.guest_address, image.info.guest_size));
     }
     image.memory_usage_counter = &total_used_memory;
     total_used_memory += Common::AlignUp(image.SizeBytes(), 1024);

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
+#include <algorithm>
 #include "common/assert.h"
 #include "common/logging/formatter.h"
 #include "core/emulator_settings.h"
@@ -124,6 +126,17 @@ void EndCapture() {
     }
 
     if (capture_state == CaptureState::InProgress) {
+        // SHADPS4_RDOC_CAPTURE_FRAMES=N keeps a capture open across N submit-done points, for
+        // games whose graphics frame is not in the first batch (e.g. async compute first).
+        static const int frames = [] {
+            const char* env = std::getenv("SHADPS4_RDOC_CAPTURE_FRAMES");
+            return env ? std::max(1, std::atoi(env)) : 1;
+        }();
+        static int seen = 0;
+        if (++seen < frames) {
+            return;
+        }
+        seen = 0;
         rdoc_api->EndFrameCapture(nullptr, nullptr);
         capture_state = CaptureState::Idle;
     }

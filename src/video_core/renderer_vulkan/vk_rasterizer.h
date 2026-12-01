@@ -83,6 +83,9 @@ public:
     /// Flushes GPU-written shader code back to guest memory before it is parsed.
     void SyncShaderCode(VAddr code_addr);
     void SyncGraphicsShaderCode();
+    /// Copies [src_offset, +size) of src to a scratch buffer and returns the copy.
+    std::pair<const VideoCore::Buffer*, u64> SnapshotBuffer(const VideoCore::Buffer* src,
+                                                           u64 src_offset, u64 size);
     bool IsMapped(VAddr addr, u64 size);
     void MapMemory(VAddr addr, u64 size);
     void RegisterMemory(VAddr addr, u64 size);
@@ -175,6 +178,8 @@ private:
 
     // Shared by every stage of a draw (images, per-mip storage arrays and samplers), so it needs
     // room for several stages; pointers into it must stay stable, hence the fixed capacity.
+    std::unique_ptr<VideoCore::Buffer> snapshot_buffer;
+    u64 snapshot_used = 0;
     static constexpr size_t MaxImageInfos = Shader::NUM_IMAGES * 4;
     static constexpr size_t MaxBufferInfos = Shader::NUM_BUFFERS * 4;
     boost::container::static_vector<vk::DescriptorImageInfo, MaxImageInfos> image_infos;
