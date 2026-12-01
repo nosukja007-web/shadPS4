@@ -637,6 +637,27 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
         std::filesystem::create_directory(mount_captures_dir);
     }
     VideoCore::SetOutputDir(mount_captures_dir, id);
+    // Diagnostic: SHADPS4_RDOC_CAPTURE_AT=sec[,sec...] triggers RenderDoc frame captures after
+    // that many seconds (renderdoc_enabled must be on), for captures without a keyboard.
+    if (const char* at = std::getenv("SHADPS4_RDOC_CAPTURE_AT"); at && VideoCore::IsRenderDocLoaded()) {
+        std::vector<u32> secs;
+        for (std::string_view v{at}; !v.empty();) {
+            const auto comma = v.find(',');
+            secs.push_back(static_cast<u32>(std::strtoul(std::string{v.substr(0, comma)}.c_str(), nullptr, 10)));
+            v = comma == std::string_view::npos ? std::string_view{} : v.substr(comma + 1);
+        }
+        std::thread([secs] {
+            u32 elapsed = 0;
+            for (const u32 t : secs) {
+                if (t > elapsed) {
+                    std::this_thread::sleep_for(std::chrono::seconds(t - elapsed));
+                    elapsed = t;
+                }
+                LOG_WARNING(Loader, "Triggering RenderDoc capture at {} s", t);
+                VideoCore::TriggerCapture();
+            }
+        }).detach();
+    }
 
     // Mount system fonts
     const auto& fonts_dir = EmulatorSettings.GetFontsDir();

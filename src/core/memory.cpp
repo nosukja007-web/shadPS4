@@ -230,7 +230,22 @@ PAddr MemoryManager::PoolExpand(PAddr search_start, PAddr search_end, u64 size, 
 
     if (dmem_area == dmem_map.end()) {
         // There are no suitable mappings in this range
-        LOG_ERROR(Kernel_Vmm, "Unable to find free direct memory area: size = {:#x}", size);
+        u64 free_total = 0, free_largest = 0, free_in_range = 0;
+        for (const auto& [base, area] : dmem_map) {
+            if (area.dma_type == PhysicalMemoryType::Free) {
+                free_total += area.size;
+                free_largest = std::max(free_largest, area.size);
+                if (area.base < search_end && area.GetEnd() > search_start) {
+                    free_in_range += std::min(area.GetEnd(), search_end) -
+                                     std::max(area.base, search_start);
+                }
+            }
+        }
+        LOG_ERROR(Kernel_Vmm,
+                  "Unable to find free direct memory area: size = {:#x} range=[{:#x},{:#x}) "
+                  "free_total={:#x} free_in_range={:#x} largest_free={:#x} areas={} total={:#x}",
+                  size, search_start, search_end, free_total, free_in_range, free_largest,
+                  dmem_map.size(), total_direct_size);
         return -1;
     }
 
@@ -271,7 +286,22 @@ PAddr MemoryManager::Allocate(PAddr search_start, PAddr search_end, u64 size, u6
 
     if (dmem_area == dmem_map.end() || mapping_end > search_end) {
         // There are no suitable mappings in this range
-        LOG_ERROR(Kernel_Vmm, "Unable to find free direct memory area: size = {:#x}", size);
+        u64 free_total = 0, free_largest = 0, free_in_range = 0;
+        for (const auto& [base, area] : dmem_map) {
+            if (area.dma_type == PhysicalMemoryType::Free) {
+                free_total += area.size;
+                free_largest = std::max(free_largest, area.size);
+                if (area.base < search_end && area.GetEnd() > search_start) {
+                    free_in_range += std::min(area.GetEnd(), search_end) -
+                                     std::max(area.base, search_start);
+                }
+            }
+        }
+        LOG_ERROR(Kernel_Vmm,
+                  "Unable to find free direct memory area: size = {:#x} range=[{:#x},{:#x}) "
+                  "free_total={:#x} free_in_range={:#x} largest_free={:#x} areas={} total={:#x}",
+                  size, search_start, search_end, free_total, free_in_range, free_largest,
+                  dmem_map.size(), total_direct_size);
         return -1;
     }
 
