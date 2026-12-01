@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include "core/emulator_settings.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
@@ -217,7 +218,18 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
         }
     }
 
-    if (!EmulatorSettings.IsDirectMemoryAccessEnabled() || !profile.support_bda) {
+    // A ReadConst the SRT walker could not flatten (offset computed with loops/phis, e.g.
+    // Horizon Zero Dawn) would otherwise read flatbuf[0] and draw with garbage. When the GPU
+    // supports buffer device addresses, let just those shaders read guest memory directly,
+    // even with direct memory access disabled globally. SHADPS4_NO_AUTO_DMA=1 restores the old
+    // behaviour.
+    static const bool auto_dma = [] {
+        const char* env = std::getenv("SHADPS4_NO_AUTO_DMA");
+        return !(env && env[0] == '1');
+    }();
+    const bool dma_allowed =
+        profile.support_bda && (EmulatorSettings.IsDirectMemoryAccessEnabled() || auto_dma);
+    if (!dma_allowed) {
         info.uses_dma = false;
         info.readconst_types = Info::ReadConstType::None;
     }
@@ -233,7 +245,7 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
             .buffer_type = BufferType::FaultBuffer,
             .is_written = true,
         });
-        LOG_ERROR(Render, "Enabling DMA for shader {:#x}", info.pgm_hash);
+        LOG_INFO(Render, "Enabling DMA for shader {:#x}", info.pgm_hash);
     }
 }
 
