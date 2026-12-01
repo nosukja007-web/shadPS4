@@ -80,6 +80,9 @@ public:
     u32 ReadDataFromGds(u32 gsd_offset);
     bool InvalidateMemory(VAddr addr, u64 size, bool assume_locks = false);
     bool ReadMemory(VAddr addr, u64 size, bool assume_locks = false);
+    /// Flushes GPU-written shader code back to guest memory before it is parsed.
+    void SyncShaderCode(VAddr code_addr);
+    void SyncGraphicsShaderCode();
     bool IsMapped(VAddr addr, u64 size);
     void MapMemory(VAddr addr, u64 size);
     void RegisterMemory(VAddr addr, u64 size);

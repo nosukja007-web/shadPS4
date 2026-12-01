@@ -200,6 +200,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
 
     const auto& regs = liverpool->regs;
+    SyncGraphicsShaderCode();
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
     if (!pipeline) {
         return;
@@ -268,6 +269,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         .instance_sgpr_offset = instance_sgpr_offset,
         .is_indirect = true,
     };
+    SyncGraphicsShaderCode();
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params);
     if (!pipeline) {
         return;
@@ -349,6 +351,7 @@ void Rasterizer::DispatchDirect() {
     scheduler.PopPendingOperations();
 
     const auto& cs_program = liverpool->GetCsRegs();
+    SyncShaderCode(cs_program.Address<VAddr>());
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
         return;
@@ -384,6 +387,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     scheduler.PopPendingOperations();
 
     const auto& cs_program = liverpool->GetCsRegs();
+    SyncShaderCode(cs_program.Address<VAddr>());
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
         return;
@@ -1541,6 +1545,32 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
     buffer_cache.InvalidateMemory(addr, size, assume_locks);
     texture_cache.InvalidateMemory(addr, size);
     return true;
+}
+
+void Rasterizer::SyncShaderCode(VAddr code_addr) {
+    // Some games (e.g. Horizon Zero Dawn) copy shader programs into place with the GPU (DMA).
+    // Without precise readbacks guest memory still holds the old bytes, so the recompiler would
+    // parse stale code (no header, bogus binary info) and assert. If the start of the program
+    // was written by the GPU, flush it back first; the window covers the binary info search.
+    constexpr u64 ProbeSize = 256;
+    constexpr u64 SyncSize = 64_KB;
+    if (code_addr == 0 || !IsMapped(code_addr, ProbeSize)) {
+        return;
+    }
+    if (!buffer_cache.IsRegionGpuModified(code_addr, ProbeSize)) {
+        return;
+    }
+    const u64 size = IsMapped(code_addr, SyncSize) ? SyncSize : ProbeSize;
+    buffer_cache.ReadMemory(code_addr, size, false, false, /*assume_locks=*/true);
+}
+
+void Rasterizer::SyncGraphicsShaderCode() {
+    const auto& regs = liverpool->regs;
+    for (u32 i = 0; i < 6; ++i) {
+        if (const auto* pgm = regs.ProgramForStage(i); pgm && pgm->address != 0) {
+            SyncShaderCode(pgm->Address<VAddr>());
+        }
+    }
 }
 
 bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {

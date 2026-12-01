@@ -53,7 +53,11 @@ TRANSPORT_TYPE TransportTypeFromConfigType(ConfigType config_type) {
     case ConfigType::RAW:
         return TT_MP4_RAW;
     default:
-        UNREACHABLE();
+        // Instances are reset once on creation, before sceAjmInstanceCodecInitialize sets the
+        // real config (e.g. Horizon Zero Dawn); fall back to ADTS instead of aborting.
+        LOG_DEBUG(Lib_Ajm, "AAC config type {} not set/unknown, using ADTS",
+                  static_cast<u32>(config_type));
+        return TT_MP4_ADTS;
     }
 }
 

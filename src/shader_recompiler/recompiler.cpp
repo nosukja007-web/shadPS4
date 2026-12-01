@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <algorithm>
 #include "common/logging/classes.h"
 #include "shader_recompiler/frontend/control_flow_graph.h"
 #include "shader_recompiler/frontend/decode.h"
@@ -65,9 +64,8 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
                              RuntimeInfo& runtime_info, const Profile& profile) {
     // Ensure first instruction is expected.
     constexpr u32 token_mov_vcchi = 0xBEEB03FF;
-    const bool headerless = code[0] != token_mov_vcchi;
-    if (headerless) {
-        LOG_DEBUG(Render_Recompiler, "First instruction is not s_mov_b32 vcc_hi, #imm");
+    if (code[0] != token_mov_vcchi) {
+        LOG_WARNING(Render_Recompiler, "First instruction is not s_mov_b32 vcc_hi, #imm");
     }
 
     Gcn::GcnCodeSlice slice(code.data(), code.data() + code.size());
@@ -76,24 +74,8 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     // Decode and save instructions
     IR::Program program{info};
     program.ins_list.reserve(code.size());
-    u32 pc = 0;
-    u32 max_branch_target = 0;
     while (!slice.atEnd()) {
-        const auto& inst = program.ins_list.emplace_back(decoder.decodeInstruction(slice));
-        if (!headerless) {
-            continue;
-        }
-        // A program that starts inside a larger shader blob (no header) is followed by other
-        // functions and data of that blob. Stop at the s_endpgm that no branch jumps past.
-        if (inst.IsUnconditionalBranch() || inst.IsConditionalBranch()) {
-            if (inst.opcode != Gcn::Opcode::S_SETPC_B64) {
-                max_branch_target = std::max(max_branch_target, inst.BranchTarget(pc));
-            }
-        }
-        pc += inst.length;
-        if (inst.opcode == Gcn::Opcode::S_ENDPGM && pc > max_branch_target) {
-            break;
-        }
+        program.ins_list.emplace_back(decoder.decodeInstruction(slice));
     }
 
     // Clear any previous pooled data.

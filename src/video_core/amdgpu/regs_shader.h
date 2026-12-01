@@ -228,20 +228,20 @@ struct ComputeProgram {
     }
 };
 
-static constexpr u32 TokenMovVccHi = 0xBEEB03FF;
-
-static constexpr const BinaryInfo* SearchBinaryInfo(const u32* code) {
-    if (code[0] == TokenMovVccHi) {
+static constexpr const BinaryInfo& SearchBinaryInfo(const u32* code) {
+    constexpr u32 token_mov_vcchi = 0xBEEB03FF;
+    if (code[0] == token_mov_vcchi) {
         const auto* info = std::bit_cast<const BinaryInfo*>(code + (code[1] + 1) * 2);
         if (info->Valid()) {
-            return info;
+            return *info;
         }
     }
+    constexpr u32 signature_size = sizeof(BinaryInfo::signature_ref) / sizeof(u8);
     constexpr u32 search_limit = 0x4000;
     const u32* end = code + search_limit;
     for (const u32* it = code; it < end; ++it) {
         if (const BinaryInfo* info = std::bit_cast<const BinaryInfo*>(it); info->Valid()) {
-            return info;
+            return *info;
         }
     }
     UNREACHABLE_MSG("Shader binary info not found.");
@@ -249,26 +249,11 @@ static constexpr const BinaryInfo* SearchBinaryInfo(const u32* code) {
 
 static constexpr Shader::ShaderParams GetParams(const auto& sh) {
     const auto* code = sh.template Address<u32*>();
-    const BinaryInfo* bininfo = SearchBinaryInfo(code);
-    if (code[0] != TokenMovVccHi) {
-        // The program does not start at the beginning of a compiled shader blob (no
-        // s_mov_b32 vcc_hi header), e.g. Horizon Zero Dawn points compute dispatches at entry
-        // points inside a larger blob. The blob's length and hash then describe the whole blob,
-        // so the code would be cut short or run into unrelated data and several entry points
-        // would share one hash. The code of this entry point ends where the binary info of its
-        // blob starts, and mixing that size into the hash keeps entry points apart.
-        const auto num_words =
-            static_cast<size_t>(reinterpret_cast<const u32*>(bininfo) - code);
-        return {
-            .user_data = sh.user_data,
-            .code = std::span{code, num_words},
-            .hash = bininfo->shader_hash ^ (static_cast<u64>(num_words) * 0x9E3779B97F4A7C15ULL),
-        };
-    }
+    const auto& bininfo = SearchBinaryInfo(code);
     return {
         .user_data = sh.user_data,
-        .code = std::span{code, bininfo->length / sizeof(u32)},
-        .hash = bininfo->shader_hash,
+        .code = std::span{code, bininfo.length / sizeof(u32)},
+        .hash = bininfo.shader_hash,
     };
 }
 

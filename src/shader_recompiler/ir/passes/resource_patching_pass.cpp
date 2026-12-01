@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <typeinfo>
 #include <limits>
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
@@ -142,10 +143,18 @@ public:
 
 private:
     template <typename Descriptors, typename Descriptor, typename Func>
-    static u32 Add(Descriptors& descriptors, const Descriptor& desc, Func&& pred) {
+    u32 Add(Descriptors& descriptors, const Descriptor& desc, Func&& pred) {
         const auto it{std::ranges::find_if(descriptors, pred)};
         if (it != descriptors.end()) {
             return static_cast<u32>(std::distance(descriptors.begin(), it));
+        }
+        if (descriptors.size() == descriptors.capacity()) {
+            // Out of slots: reuse the last one instead of throwing bad_alloc on the GPU thread,
+            // which would take the whole emulator down.
+            LOG_ERROR(Render_Recompiler,
+                      "Too many {} resources in shader {:#x} (limit {}), reusing last",
+                      typeid(Descriptor).name(), info.pgm_hash, descriptors.capacity());
+            return static_cast<u32>(descriptors.size()) - 1;
         }
         descriptors.push_back(desc);
         return static_cast<u32>(descriptors.size()) - 1;
