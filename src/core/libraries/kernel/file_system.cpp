@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <chrono>
 #include <climits>
 #include <condition_variable>
@@ -437,8 +438,24 @@ s64 PS4_SYSV_ABI sceKernelWrite(s32 fd, const void* buf, u64 nbytes) {
 
 static thread_local std::vector<u8> file_buf{};
 
+static bool TraceReads() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADPS4_TRACE_READS");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+
 s64 ReadFile(Core::FileSys::File* file, void* buf, u64 nbytes) {
     const auto* memory = Core::Memory::Instance();
+    const s64 trace_pos = TraceReads() ? file->Tell() : 0;
+    SCOPE_EXIT {
+        if (TraceReads()) {
+            const s64 now = file->Tell();
+            LOG_INFO(Kernel_Fs, "[READ] {} pos={:#x} req={:#x} got={:#x} buf={}", file->m_guest_name,
+                     trace_pos, nbytes, now - trace_pos, buf);
+        }
+    };
     // Invalidate up to the actual number of bytes that could be read.
     const auto remaining = file->GetSize() - file->Tell();
     memory->InvalidateMemory(reinterpret_cast<VAddr>(buf), std::min<u64>(nbytes, remaining));
