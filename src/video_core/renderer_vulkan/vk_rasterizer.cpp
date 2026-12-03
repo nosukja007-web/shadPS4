@@ -933,8 +933,18 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                             cpu_pages += buffer_cache.IsRegionCpuModified(vsharp.base_address + off, 4_KB);
                             gpu_pages += buffer_cache.IsRegionGpuModified(vsharp.base_address + off, 4_KB);
                         }
-                        VideoCore::Watch::Log("bind_state", wb, "cpu_nonzero_qwords={} of {} cpu_pages={} gpu_pages={}",
-                                              nz, size / 8, cpu_pages, gpu_pages);
+                        std::string blocks;
+                        if (size >= 1_MB) {
+                            for (u64 b = 0; b < size; b += 64_KB) {
+                                u64 bnz = 0;
+                                for (u64 i = b / 8; i < std::min<u64>(size, b + 64_KB) / 8; ++i) {
+                                    bnz += q[i] != 0;
+                                }
+                                blocks += fmt::format("{}", bnz == 0 ? '0' : (bnz < 4096 ? 'p' : 'F'));
+                            }
+                        }
+                        VideoCore::Watch::Log("bind_state", wb, "cpu_nonzero_qwords={} of {} cpu_pages={} gpu_pages={} blocks64k={}",
+                                              nz, size / 8, cpu_pages, gpu_pages, blocks);
                         VideoCore::Watch::Log(desc.is_written ? "bind_buffer_rw" : "bind_buffer_ro",
                                               wb, "shader {:#x} stage={} [{:#x},+{:#x}) fmt={} stride={} dfmt={} nfmt={}",
                                               stage.pgm_hash, magic_enum::enum_name(stage.hw_stage),
