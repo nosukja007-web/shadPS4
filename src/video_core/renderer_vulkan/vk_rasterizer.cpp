@@ -378,6 +378,32 @@ void Rasterizer::DispatchDirect() {
     cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
     DebugState.IncDispatch();
 
+    // Diagnostic: with SHADPS4_WATCH_ADDR set, read back what a watched buffer write produced.
+    if (VideoCore::Watch::Enabled()) {
+        for (const auto& desc : cs.buffers) {
+            if (!desc.is_written || desc.buffer_type != Shader::BufferType::Guest) {
+                continue;
+            }
+            const auto vs = desc.GetSharp(cs);
+            const u64 size = std::min<u64>(vs.GetSize(), 64_KB * 4);
+            if (vs.base_address == 0 || size == 0) {
+                continue;
+            }
+            if (const VAddr wb = VideoCore::Watch::Hit(vs.base_address, size)) {
+                buffer_cache.ReadMemory(vs.base_address, size, false, false, true);
+                u64 nz = 0;
+                const auto* q = reinterpret_cast<const u64*>(vs.base_address);
+                for (u64 i = 0; i < size / 8; ++i) {
+                    nz += q[i] != 0;
+                }
+                VideoCore::Watch::Log("dispatch_result", wb,
+                                      "shader {:#x} dims=({},{},{}) [{:#x},+{:#x}) nonzero_qwords={} of {}",
+                                      cs.pgm_hash, cs_program.dim_x, cs_program.dim_y,
+                                      cs_program.dim_z, vs.base_address, size, nz, size / 8);
+            }
+        }
+    }
+
     ResetBindings(true);
 }
 
@@ -897,6 +923,18 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 }
                 if (VideoCore::Watch::Enabled()) {
                     if (const VAddr wb = VideoCore::Watch::Hit(vsharp.base_address, size)) {
+                        u64 nz = 0;
+                        u32 cpu_pages = 0, gpu_pages = 0;
+                        const auto* q = reinterpret_cast<const u64*>(vsharp.base_address);
+                        for (u64 i = 0; i < size / 8; ++i) {
+                            nz += q[i] != 0;
+                        }
+                        for (u64 off = 0; off < size; off += 4_KB) {
+                            cpu_pages += buffer_cache.IsRegionCpuModified(vsharp.base_address + off, 4_KB);
+                            gpu_pages += buffer_cache.IsRegionGpuModified(vsharp.base_address + off, 4_KB);
+                        }
+                        VideoCore::Watch::Log("bind_state", wb, "cpu_nonzero_qwords={} of {} cpu_pages={} gpu_pages={}",
+                                              nz, size / 8, cpu_pages, gpu_pages);
                         VideoCore::Watch::Log(desc.is_written ? "bind_buffer_rw" : "bind_buffer_ro",
                                               wb, "shader {:#x} stage={} [{:#x},+{:#x}) fmt={} stride={} dfmt={} nfmt={}",
                                               stage.pgm_hash, magic_enum::enum_name(stage.hw_stage),
