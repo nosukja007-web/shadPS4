@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <fmt/format.h>
 #include "common/alignment.h"
 #include "common/arch.h"
@@ -105,6 +106,13 @@ s32 Module::Start(u64 args, const void* argp, void* param) {
     return reinterpret_cast<EntryFunc>(addr)(args, argp, param);
 }
 
+#ifdef _WIN32
+[[gnu::noinline]] static void DebugBreakWithBase(volatile u64 base) {
+    (void)base;
+    __debugbreak();
+}
+#endif
+
 void Module::LoadModuleToMemory(u32& max_tls_index) {
     static constexpr size_t BlockAlign = 0x1000;
     static constexpr u64 TrampolineSize = 8_MB;
@@ -127,6 +135,15 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
                           MemoryProt::NoAccess, MemoryMapFlags::NoFlags, VMAType::Reserved, name);
     ASSERT_MSG(result == ORBIS_OK, "Failed to reserve memory for module {}", name);
     LOG_INFO(Core_Linker, "Loading module {} to {}", name, fmt::ptr(*out_addr));
+#ifdef _WIN32
+    // Diagnostic: SHADPS4_DEBUGBREAK_EBOOT=1 breaks into an attached debugger with the
+    // executable's load base in rcx, so hardware breakpoints can be placed at eboot offsets.
+    if (is_executable) {
+        if (const char* env = std::getenv("SHADPS4_DEBUGBREAK_EBOOT"); env && env[0] == '1') {
+            DebugBreakWithBase(base_virtual_addr);
+        }
+    }
+#endif
 
 #ifdef ARCH_X86_64
     // Initialize trampoline generator.
