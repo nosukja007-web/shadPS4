@@ -115,7 +115,6 @@ s32 Module::Start(u64 args, const void* argp, void* param) {
 
 void Module::LoadModuleToMemory(u32& max_tls_index) {
     static constexpr size_t BlockAlign = 0x1000;
-    static constexpr u64 TrampolineSize = 8_MB;
 
     // Retrieve elf header and program header
     const auto elf_header = elf.GetElfHeader();
@@ -126,6 +125,8 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
     // Reserve memory area for module
     const bool is_executable =
         elf_header.e_type == ET_SCE_EXEC || elf_header.e_type == ET_SCE_DYNEXEC;
+    // Game code can need tens of thousands of relocated short patches (static CPU patching).
+    const u64 TrampolineSize = IsSystemLib() ? 8_MB : 64_MB;
     const u64 load_base = is_executable   ? ExecutableLoadBase
                           : IsSystemLib() ? SystemModuleLoadBase
                                           : GameModuleLoadBase;
@@ -200,11 +201,11 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
     // Static patching rewrites the functions of the executable segments ahead of time. Initially
     // useful because Windows uses it for guest red-zone protection, and macOS to apply its CPU
     // patches, but now used on all OSes to patch 4-byte instructions
-#if defined(_WIN32)
-    const bool use_static_patching = WindowsGuestRedZoneProtection::IsStaticPatchingEnabled();
-#else
+    // On Windows too: without it, 4-byte EXTRQ/INSERTQ (and other short trampoline patches) are
+    // left to the illegal-instruction handler, which produced corrupted results in practice
+    // (Horizon Zero Dawn animation decoding). When red-zone protection is off the plain CPU
+    // patching pass is used.
     constexpr bool use_static_patching = true;
-#endif
     std::vector<std::pair<VAddr, u64>> executable_segments;
     std::vector<uintptr_t> function_starts;
 #endif
@@ -402,10 +403,16 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
         const bool red_zone_protection = WindowsGuestRedZoneProtection::IsStaticPatchingEnabled();
         RedZonePatchResult total{};
         for (const auto& [segment_addr, segment_size] : executable_segments) {
-            total +=
-                red_zone_protection
-                    ? PatchRedZoneMemoryInstructions(segment_addr, segment_size, function_starts)
-                    : PatchCpuInstructionsStatically(segment_addr, segment_size, function_starts);
+            try {
+                total += red_zone_protection
+                             ? PatchRedZoneMemoryInstructions(segment_addr, segment_size,
+                                                              function_starts)
+                             : PatchCpuInstructionsStatically(segment_addr, segment_size,
+                                                              function_starts);
+            } catch (const std::exception& e) {
+                LOG_ERROR(Core_Linker, "Static patching of {} segment {:#x} failed: {}", name,
+                          segment_addr, e.what());
+            }
         }
         if (total.function_count == 0) {
             if (!executable_segments.empty()) {
@@ -448,10 +455,11 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
         } else {
             LOG_INFO(Core_Linker,
                      "Static CPU patching for {}: {} functions, {} instructions patched in place, "
-                     "{}/{} short instructions relocated ({} left to the exception handler); "
+                     "{}/{} short instructions relocated ({} trapped, {} left to the exception handler); "
                      "outside functions: {} patched in place, {} left to the exception handler",
                      name, total.function_count, total.inplace_cpu_patch_instruction_count,
                      total.patched_cpu_patch_instruction_count, total.cpu_patch_instruction_count,
+                     total.trapped_cpu_patch_instruction_count,
                      total.unsupported_cpu_patch_instruction_count,
                      total.uncovered_inplace_cpu_patch_instruction_count,
                      total.uncovered_unsupported_cpu_patch_instruction_count);

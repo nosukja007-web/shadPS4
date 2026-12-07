@@ -98,6 +98,11 @@ static IR::Inst* FindBallotForMaskedBitCount(const IR::Inst& mbcnt) {
         return nullptr;
     }
     inst = inst->Arg(0).Inst();
+    // Look through a "select(true, ballot, x)" that the frontend emits when the ballot result
+    // is written to an SGPR pair under a condition.
+    while (inst->GetOpcode() == IR::Opcode::SelectU64 && !inst->Arg(1).IsImmediate()) {
+        inst = inst->Arg(1).Inst();
+    }
     return inst->GetOpcode() == IR::Opcode::Ballot ? inst : nullptr;
 }
 
@@ -114,6 +119,7 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
     }
 
     std::vector<IR::Inst*> worklist;
+    std::vector<IR::Inst*> masked_counts;
     const auto uniform_blocks = FindUniformBlocks(program);
     for (IR::Block* block : program.blocks) {
         const bool is_uniform = std::ranges::contains(uniform_blocks, block);
@@ -136,12 +142,17 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                     push_worklist(inst);
                 }
             } else if (inst.GetOpcode() == IR::Opcode::MaskedBitCount32) {
-                IR::Inst* const ballot = FindBallotForMaskedBitCount(inst);
-                if (ballot == nullptr ||
-                    std::ranges::contains(uniform_blocks, ballot->GetParent())) {
-                    worklist.push_back(&inst);
-                }
+                masked_counts.push_back(&inst);
             }
+        }
+    }
+    // A masked bit count must use the same lane width as the ballot that produced its mask.
+    // Widening the count to 64 lanes while the ballot stays per-subgroup gives every lane of
+    // the second subgroup the wrong prefix, which leaves holes in append-style output buffers.
+    for (IR::Inst* inst : masked_counts) {
+        IR::Inst* const ballot = FindBallotForMaskedBitCount(*inst);
+        if (ballot == nullptr || std::ranges::contains(worklist, ballot)) {
+            worklist.push_back(inst);
         }
     }
     if (worklist.empty()) {

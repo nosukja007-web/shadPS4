@@ -9,10 +9,13 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <unordered_set>
+#include <immintrin.h>
+#include <unordered_map>
 #include <vector>
 #include <Zydis/Zydis.h>
 #include <cmrc/cmrc.hpp>
@@ -392,6 +395,130 @@ static void GenerateReciprocalInstruction(void* address, const ZydisDecodedInstr
     c.vmovups(xmm_scratch2.cvt256(), ptr[rsp + 32]);
     c.vmovups(xmm_scratch1.cvt256(), ptr[rsp]);
     c.lea(rsp, ptr[rsp + rsp_disp]);
+}
+
+// Scalar forms (RSQRTSS/RCPSS and their VEX versions) differ between Intel and AMD in the same
+// way as the packed forms. Compute the AMD-exact value for the low lane and merge it.
+static void GenerateScalarReciprocal(void* address, const ZydisDecodedInstruction& instruction,
+                                     const ZydisDecodedOperand* operands, Xbyak::CodeGenerator& c,
+                                     bool rsqrt, bool vex) {
+    bool table_loaded = InitializeIndexTables();
+    ASSERT_MSG(table_loaded, "Failed to load RCP index table");
+
+    const ZydisDecodedOperand& dst_op = operands[0];
+    const ZydisDecodedOperand& src_op = vex ? operands[2] : operands[1];
+    ASSERT_MSG(dst_op.type == ZYDIS_OPERAND_TYPE_REGISTER, "operand 0 must be a register");
+    const auto dst = ZydisToXbyakRegisterOperand(dst_op);
+    const Xbyak::Xmm dst_reg(dst.getIdx());
+    Xbyak::Xmm merge_reg = dst_reg;
+    if (vex) {
+        const auto merge = ZydisToXbyakRegisterOperand(operands[1]);
+        merge_reg = Xbyak::Xmm(merge.getIdx());
+    }
+    const bool is_src_mem = src_op.type == ZYDIS_OPERAND_TYPE_MEMORY;
+
+    std::array<bool, 16> taken = {};
+    taken[dst_reg.getIdx()] = true;
+    taken[merge_reg.getIdx()] = true;
+    Xbyak::Xmm src_reg;
+    if (!is_src_mem) {
+        src_reg = Xbyak::Xmm(ZydisToXbyakRegisterOperand(src_op).getIdx());
+        taken[src_reg.getIdx()] = true;
+    }
+    std::array<Xbyak::Xmm, 5> t;
+    {
+        int k = 0;
+        for (int i = 0; i < 16 && k < 5; ++i) {
+            if (!taken[i]) {
+                t[k++] = Xbyak::Xmm(i);
+            }
+        }
+    }
+    const auto& s1 = t[0];
+    const auto& s2 = t[1];
+    const auto& s3 = t[2];
+    const auto& in = t[3];
+    const auto& nan_mask = t[4];
+
+    const Xbyak::Reg64 scratch1 = rax;
+    const Xbyak::Reg64 scratch2 = rcx;
+    const int ymm_storage = 32 * 5;
+    const int rsp_disp = 128 + ymm_storage;
+    c.lea(rsp, ptr[rsp - rsp_disp]);
+    for (int i = 0; i < 5; ++i) {
+        c.vmovups(ptr[rsp + 32 * i], t[i].cvt256());
+    }
+    c.pushfq();
+    c.push(scratch1);
+    c.push(scratch2);
+
+    if (is_src_mem) {
+        if (src_op.mem.base == ZYDIS_REGISTER_RIP) {
+            const u64 target = (u64)address + instruction.length + src_op.mem.disp.value;
+            c.mov(rax, target);
+            c.vmovss(in, ptr[rax]);
+        } else {
+            ZydisDecodedOperand operand = src_op;
+            if (src_op.mem.base == ZYDIS_REGISTER_RSP) {
+                operand.mem.disp.size = 32;
+                operand.mem.disp.value += rsp_disp + 8 * 3;
+            }
+            Xbyak::Address mem = ZydisToXbyakMemoryOperand(address, instruction, operand);
+            c.vmovss(in, mem);
+        }
+    } else {
+        c.vmovaps(in, src_reg);
+    }
+
+    void* index_table = rsqrt ? rsqrt_index_table.data() : rcp_index_table.data();
+    const int* xor_table = rsqrt ? rsqrt_xor_values.data() : rcp_xor_values.data();
+    c.mov(scratch1, reinterpret_cast<u64>(index_table));
+    c.mov(scratch2, reinterpret_cast<u64>(xor_table));
+    c.vcmpunordps(nan_mask, in, in);
+    c.vpcmpeqd(s2, s2, s2);
+    c.vpsrld(s3, in, 11);
+    c.vgatherdps(s1, ptr[scratch1 + s3], s2);
+    c.vpslld(s1, s1, 24);
+    c.vpsrld(s1, s1, 24);
+    c.vpcmpeqd(s2, s2, s2);
+    c.vgatherdps(s3, ptr[scratch2 + s1 * 4], s2);
+    if (rsqrt) {
+        c.vrsqrtps(s1, in);
+    } else {
+        c.vrcpps(s1, in);
+    }
+    c.vxorps(s1, s1, s3);
+    c.vblendvps(s1, s1, in, nan_mask);
+    if (vex) {
+        c.vblendps(dst_reg, merge_reg, s1, 1);
+    } else {
+        c.blendps(dst_reg, s1, 1);
+    }
+
+    c.pop(scratch2);
+    c.pop(scratch1);
+    c.popfq();
+    for (int i = 0; i < 5; ++i) {
+        c.vmovups(t[i].cvt256(), ptr[rsp + 32 * i]);
+    }
+    c.lea(rsp, ptr[rsp + rsp_disp]);
+}
+
+static void GenerateRSQRTSS(void* address, const ZydisDecodedInstruction& instruction,
+                            const ZydisDecodedOperand* operands, Xbyak::CodeGenerator& c) {
+    GenerateScalarReciprocal(address, instruction, operands, c, true, false);
+}
+static void GenerateVRSQRTSS(void* address, const ZydisDecodedInstruction& instruction,
+                             const ZydisDecodedOperand* operands, Xbyak::CodeGenerator& c) {
+    GenerateScalarReciprocal(address, instruction, operands, c, true, true);
+}
+static void GenerateRCPSS(void* address, const ZydisDecodedInstruction& instruction,
+                          const ZydisDecodedOperand* operands, Xbyak::CodeGenerator& c) {
+    GenerateScalarReciprocal(address, instruction, operands, c, false, false);
+}
+static void GenerateVRCPSS(void* address, const ZydisDecodedInstruction& instruction,
+                           const ZydisDecodedOperand* operands, Xbyak::CodeGenerator& c) {
+    GenerateScalarReciprocal(address, instruction, operands, c, false, true);
 }
 
 static void GenerateRSQRTPS(void* address, const ZydisDecodedInstruction& instruction,
@@ -947,6 +1074,10 @@ static const std::unordered_map<ZydisMnemonic, std::vector<PatchInfo>> Patches =
     {ZYDIS_MNEMONIC_VRSQRTPS, {{FilterIntelCPU, GenerateVRSQRTPS, true}}},
     {ZYDIS_MNEMONIC_RCPPS, {{FilterIntelCPU, GenerateRCPPS, true}}},
     {ZYDIS_MNEMONIC_VRCPPS, {{FilterIntelCPU, GenerateVRCPPS, true}}},
+    {ZYDIS_MNEMONIC_RSQRTSS, {{FilterIntelCPU, GenerateRSQRTSS, true}}},
+    {ZYDIS_MNEMONIC_VRSQRTSS, {{FilterIntelCPU, GenerateVRSQRTSS, true}}},
+    {ZYDIS_MNEMONIC_RCPSS, {{FilterIntelCPU, GenerateRCPSS, true}}},
+    {ZYDIS_MNEMONIC_VRCPSS, {{FilterIntelCPU, GenerateVRCPSS, true}}},
 
 #if defined(__APPLE__)
     // Rosetta 2
@@ -986,12 +1117,31 @@ struct PatchModule {
     /// Prevents repeated generation attempts after the fixed trampoline area is exhausted.
     bool trampoline_exhausted{};
 
+    /// Size of the trampoline area.
+    u64 trampoline_capacity{};
+
     PatchModule(u8* module_ptr, const u64 module_size, u8* trampoline_ptr,
                 const u64 trampoline_size)
         : start(module_ptr), end(module_ptr + module_size), patch_gen(module_size, module_ptr),
-          trampoline_gen(trampoline_size, trampoline_ptr) {}
+          trampoline_gen(trampoline_size, trampoline_ptr), trampoline_capacity(trampoline_size) {}
 };
 static std::map<u64, PatchModule> modules;
+
+/// Stops trampoline generation before the area overflows. Xbyak reports overflow with a C++
+/// exception, which the Windows vectored exception handler treats as a fatal guest fault.
+static bool TrampolineNearlyFull(PatchModule* module) {
+    constexpr u64 Reserve = 4096; // larger than any single generated trampoline
+    if (module->trampoline_exhausted) {
+        return true;
+    }
+    if (module->trampoline_gen.getSize() + Reserve > module->trampoline_capacity) {
+        LOG_WARNING(Core, "Patch trampoline space exhausted for module at {}",
+                    fmt::ptr(module->start));
+        module->trampoline_exhausted = true;
+        return true;
+    }
+    return false;
+}
 
 static bool HandleTrampolineError(PatchModule* module, const Xbyak::Error& error) {
     if (static_cast<int>(error) != Xbyak::ERR_CODE_IS_TOO_BIG) {
@@ -1045,7 +1195,7 @@ static std::pair<bool, u64> TryPatch(u8* code, PatchModule* module, bool allow_t
                     return std::make_pair(false, instruction.length);
                 }
 
-                if (needs_trampoline && (!allow_trampoline || module->trampoline_exhausted)) {
+                if (needs_trampoline && (!allow_trampoline || TrampolineNearlyFull(module))) {
                     return std::make_pair(false, instruction.length);
                 }
 
@@ -1170,6 +1320,88 @@ static void IncrementRip(void* ctx, u64 length) {
 #endif
 }
 
+// Short VEX RSQRTPS/RCPPS/RSQRTSS/RCPSS sites that static patching could not relocate are
+// replaced by UD2 and emulated here with AMD-exact results.
+static std::mutex rcp_trap_mutex;
+static std::unordered_map<uintptr_t, std::array<u8, 4>> rcp_trap_sites;
+
+static bool RcpTrapEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("SHADPS4_RCP_TRAP");
+        return v == nullptr || v[0] != '0';
+    }();
+    return enabled;
+}
+
+static bool IsShortVexReciprocal(const u8* b) {
+    return b[0] == 0xC5 && (b[2] == 0x52 || b[2] == 0x53) && (b[3] & 0xC0) == 0xC0 &&
+           (b[1] & 0x04) == 0 && ((b[1] & 3) == 0 || (b[1] & 3) == 2);
+}
+
+static void InstallRcpTrap(uintptr_t site) {
+    u8* b = reinterpret_cast<u8*>(site);
+    std::array<u8, 4> original{b[0], b[1], b[2], b[3]};
+    {
+        std::scoped_lock lk{rcp_trap_mutex};
+        rcp_trap_sites.emplace(site, original);
+    }
+    b[0] = 0x0F;
+    b[1] = 0x0B;
+    b[2] = 0x90;
+    b[3] = 0x90;
+}
+
+static u32 AmdReciprocalBits(u32 bits, bool rsqrt);
+
+static bool TryExecuteRcpTrap(void* ctx, void* code_address) {
+    std::array<u8, 4> b;
+    {
+        std::scoped_lock lk{rcp_trap_mutex};
+        const auto it = rcp_trap_sites.find(reinterpret_cast<uintptr_t>(code_address));
+        if (it == rcp_trap_sites.end()) {
+            return false;
+        }
+        b = it->second;
+    }
+    const bool rsqrt = b[2] == 0x52;
+    const bool scalar = (b[1] & 3) == 2;
+    const u8 reg = ((b[3] >> 3) & 7) | ((b[1] & 0x80) ? 0 : 8);
+    const u8 rm = b[3] & 7;
+    const u8 vvvv = (~b[1] >> 3) & 0xF;
+    u32 src[4], src1[4];
+    std::memcpy(src, GetXmmPointer(ctx, rm), 16);
+    std::memcpy(src1, GetXmmPointer(ctx, vvvv), 16);
+    u32 out[4];
+    if (scalar) {
+        out[0] = AmdReciprocalBits(src[0], rsqrt);
+        out[1] = src1[1];
+        out[2] = src1[2];
+        out[3] = src1[3];
+    } else {
+        for (int i = 0; i < 4; ++i) {
+            out[i] = AmdReciprocalBits(src[i], rsqrt);
+        }
+    }
+    std::memcpy(GetXmmPointer(ctx, reg), out, 16);
+    IncrementRip(ctx, 4);
+    return true;
+}
+
+static u32 AmdReciprocalBits(u32 bits, bool rsqrt) {
+    float x;
+    std::memcpy(&x, &bits, 4);
+    if (x != x) {
+        return bits;
+    }
+    InitializeIndexTables();
+    const __m128 v = _mm_set_ss(x);
+    const float r = _mm_cvtss_f32(rsqrt ? _mm_rsqrt_ss(v) : _mm_rcp_ss(v));
+    u32 rb;
+    std::memcpy(&rb, &r, 4);
+    const u8 idx = (rsqrt ? rsqrt_index_table : rcp_index_table)[bits >> 11];
+    return rb ^ static_cast<u32>(rsqrt ? rsqrt_xor_values[idx] : rcp_xor_values[idx]);
+}
+
 static bool TryExecuteIllegalInstruction(void* ctx, void* code_address) {
     // We need to decode the instruction to find out what it is. Normally we'd use a fully fleshed
     // out decoder like Zydis, however Zydis does a bunch of stuff that impact performance that we
@@ -1230,14 +1462,6 @@ static bool TryExecuteIllegalInstruction(void* ctx, void* code_address) {
         }
 
         u64 index = (lowQWordSrc >> 8) & 0x3F;
-        if (length + index > 64) {
-            // Undefined behavior if length + index is bigger than 64 according to the spec,
-            // we'll warn and continue execution.
-            LOG_TRACE(Core,
-                      "extrq at {} with length {} and index {} is bigger than 64, "
-                      "undefined behavior",
-                      fmt::ptr(code_address), length, index);
-        }
 
         lowQWordDst >>= index;
         lowQWordDst &= mask;
@@ -2129,7 +2353,7 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
 
         const auto emit_span = [&](const RelocationSpan& span) -> std::optional<size_t> {
             const size_t trampoline_offset = module->trampoline_gen.getSize();
-            if (module->trampoline_exhausted) {
+            if (TrampolineNearlyFull(module)) {
                 return std::nullopt;
             }
             try {
@@ -2302,7 +2526,18 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
         const auto record_unsupported = [&](uintptr_t site) {
             const auto& rewrite = rewrite_sites.at(site);
             if (rewrite.cpu_patch != nullptr) {
+                if (RcpTrapEnabled() && IsShortVexReciprocal(reinterpret_cast<const u8*>(site))) {
+                    InstallRcpTrap(site);
+                    ++result.trapped_cpu_patch_instruction_count;
+                    return;
+                }
                 ++result.unsupported_cpu_patch_instruction_count;
+                static const bool dump_unsupported = std::getenv("SHADPS4_PATCH_DUMP") != nullptr;
+                if (dump_unsupported) {
+                    const u8* b = reinterpret_cast<const u8*>(site);
+                    LOG_INFO(Core, "UNSUP site={:#x} bytes={:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                             site, b[0], b[1], b[2], b[3], b[4], b[5]);
+                }
             }
             if (rewrite.protect_red_zone) {
                 ++result.unrelocatable_memory_instruction_count;
@@ -2654,6 +2889,9 @@ static bool PatchesAccessViolationHandler(void* context, void* /* fault_address 
 
 static bool PatchesIllegalInstructionHandler(void* context) {
     void* code_address = Common::GetRip(context);
+    if (TryExecuteRcpTrap(context, code_address)) {
+        return true;
+    }
 #if defined(_WIN32)
     // Windows static guest red-zone protection
     const bool inspect_short_cpu_patch =

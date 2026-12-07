@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <mutex>
 #include <set>
 #include <unordered_set>
@@ -909,10 +910,22 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             if (vsharp.base_address == 0 || vsharp.GetSize() == 0) {
                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
             } else {
-                const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
+                u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
+                // Games use "unbounded" V#s (num_records ~0xFFFFFFFF) to address memory freely.
+                // Binding the whole mapping (often hundreds of MB) through the buffer cache makes
+                // every draw re-validate that range, which can drop a game to ~0 FPS. Limit the
+                // window; out-of-window reads return zero by robust buffer access.
+                static const u64 unbounded_cap = [] {
+                    const char* env = std::getenv("SHADPS4_UNBOUNDED_CAP_MB");
+                    return (env ? std::strtoull(env, nullptr, 10) : 64ULL) * 1_MB;
+                }();
+                const bool unbounded = vsharp.GetSize() >= 0xF0000000ULL;
+                if (unbounded && unbounded_cap != 0 && size > unbounded_cap) {
+                    size = unbounded_cap;
+                }
                 if (size != vsharp.GetSize()) {
-                    LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x}",
-                              vsharp.GetSize(), size, stage.pgm_hash);
+                    LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x} base {:#x}",
+                              vsharp.GetSize(), size, stage.pgm_hash, vsharp.base_address);
                 }
                 VideoCore::ObtainBufferFlags flags = {};
                 if (desc.is_written) {
