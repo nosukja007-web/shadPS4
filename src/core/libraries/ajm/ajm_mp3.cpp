@@ -155,7 +155,15 @@ DecoderResult AjmMp3Decoder::ProcessData(std::span<u8>& in_buf, SparseOutputBuff
 
     int ret = av_parser_parse2(m_parser, m_codec_context, &pkt->data, &pkt->size, in_buf.data(),
                                in_buf.size(), AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
-    ASSERT_MSG(ret >= 0, "Error while parsing {}", ret);
+    if (ret < 0) {
+        // Corrupt or unexpected input must not take the whole emulator down: report it to the
+        // game like the real decoder does and drop the rest of this input.
+        LOG_WARNING(Lib_Ajm, "MP3 parser error {}, dropping {} input bytes", ret, in_buf.size());
+        in_buf = {};
+        av_packet_free(&pkt);
+        result.result |= ORBIS_AJM_RESULT_INVALID_DATA;
+        return result;
+    }
     in_buf = in_buf.subspan(ret);
 
     if (pkt->size >= 4) {
@@ -164,7 +172,14 @@ DecoderResult AjmMp3Decoder::ProcessData(std::span<u8>& in_buf, SparseOutputBuff
         m_header = std::byteswap(raw_header);
         AjmDecMp3ParseFrame info{};
         auto res = ParseMp3Header(pkt->data, pkt->size, true, &info);
-        ASSERT(res == ORBIS_OK);
+        if (res != ORBIS_OK) {
+            // Not a valid MP3 frame (e.g. junk between frames). Skip this packet.
+            LOG_WARNING(Lib_Ajm, "Skipping MP3 packet with invalid header {:#010x} ({} bytes)",
+                        std::byteswap(raw_header), pkt->size);
+            av_packet_free(&pkt);
+            result.result |= ORBIS_AJM_RESULT_INVALID_DATA;
+            return result;
+        }
 
         m_frame_samples = info.samples_per_channel;
         if (info.total_samples != 0 || info.encoder_delay != 0) {
@@ -181,7 +196,10 @@ DecoderResult AjmMp3Decoder::ProcessData(std::span<u8>& in_buf, SparseOutputBuff
         pkt->dts = m_parser->dts;
         pkt->flags = (m_parser->key_frame == 1) ? AV_PKT_FLAG_KEY : 0;
         ret = avcodec_send_packet(m_codec_context, pkt);
-        ASSERT_MSG(ret >= 0, "Error submitting the packet to the decoder {}", ret);
+        if (ret < 0) {
+            LOG_WARNING(Lib_Ajm, "MP3 decoder rejected a packet: {}", ret);
+            result.result |= ORBIS_AJM_RESULT_CODEC_ERROR;
+        }
 
         // Read all the output frames (in general there may be any number of them
         while (ret >= 0) {
@@ -191,7 +209,10 @@ DecoderResult AjmMp3Decoder::ProcessData(std::span<u8>& in_buf, SparseOutputBuff
                 av_frame_free(&frame);
                 break;
             } else if (ret < 0) {
-                UNREACHABLE_MSG("Error during decoding");
+                LOG_WARNING(Lib_Ajm, "MP3 decoding error: {}", ret);
+                av_frame_free(&frame);
+                result.result |= ORBIS_AJM_RESULT_CODEC_ERROR;
+                break;
             }
             frame = ConvertAudioFrame(frame);
 
