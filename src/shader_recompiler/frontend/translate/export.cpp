@@ -49,14 +49,36 @@ static u32 MaskFromExportFormat(u8 mask, AmdGpu::ShaderExportFormat export_forma
 
 void Translator::ExportRenderTarget(const GcnInst& inst) {
     const auto& exp = inst.control.exp;
-    const IR::Attribute mrt{exp.target};
-    info.mrt_mask |= 1u << static_cast<u8>(mrt);
+    const IR::Attribute export_target{exp.target};
+    const u32 export_idx =
+        static_cast<u32>(export_target) - static_cast<u32>(IR::Attribute::RenderTarget0);
 
     // Dual source blending uses MRT1 for exporting src1
-    u32 color_buffer_idx = static_cast<u32>(mrt) - static_cast<u32>(IR::Attribute::RenderTarget0);
+    IR::Attribute mrt = export_target;
+    u32 color_buffer_idx = export_idx;
     if (runtime_info.hw.fs.dual_source_blending && mrt == IR::Attribute::RenderTarget1) {
         color_buffer_idx = 0;
+    } else {
+        // The N-th export goes to the N-th buffer enabled in CB_SHADER_MASK.
+        const auto& buffers = runtime_info.hw.fs.color_buffers;
+        bool found = false;
+        for (u32 cb = 0; cb < buffers.size(); ++cb) {
+            if (buffers[cb].exported && buffers[cb].export_index == export_idx) {
+                color_buffer_idx = cb;
+                mrt = static_cast<IR::Attribute>(static_cast<u32>(IR::Attribute::RenderTarget0) +
+                                                 cb);
+                found = true;
+                break;
+            }
+        }
+        if (!found && buffers[export_idx].exported &&
+            buffers[export_idx].export_index != export_idx) {
+            // The buffer this export reaches is not bound, and the buffer with the same number
+            // takes a different export.
+            return;
+        }
     }
+    info.mrt_mask |= 1u << static_cast<u8>(mrt);
 
     const auto color_buffer = runtime_info.hw.fs.color_buffers[color_buffer_idx];
     if (color_buffer.export_format == AmdGpu::ShaderExportFormat::Zero || exp.en == 0) {

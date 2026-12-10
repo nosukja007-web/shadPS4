@@ -179,6 +179,11 @@ struct PsColorBuffer {
     AmdGpu::NumberConversion num_conversion : 3;
     AmdGpu::ShaderExportFormat export_format : 4;
     u32 blend_self_scale : 1;
+    // Color export (exp mrtN) that writes this buffer. The hardware sends the N-th export to the
+    // N-th buffer enabled in CB_SHADER_MASK, so this differs from the buffer index when the mask
+    // has holes.
+    u32 export_index : 3;
+    u32 exported : 1;
     AmdGpu::CompMapping swizzle;
 
     bool operator==(const PsColorBuffer& other) const = default;

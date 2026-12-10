@@ -451,8 +451,30 @@ bool PipelineCache::RefreshGraphicsKey() {
     const bool skip_cb_binding =
         regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
 
+    // The hardware sends the N-th color export to the N-th buffer enabled in CB_SHADER_MASK, and
+    // SPI_SHADER_COL_FORMAT holds one format per export. When the mask has a hole (a disabled
+    // buffer below an enabled one) the export numbers no longer match the buffer numbers.
+    bool export_mask_has_hole = false;
+    {
+        bool seen_disabled = false;
+        for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+            if (regs.color_shader_mask.GetMask(cb) == 0) {
+                seen_disabled = true;
+            } else if (seen_disabled) {
+                export_mask_has_hole = true;
+            }
+        }
+    }
+
     // First pass to fill render target information needed by shader recompiler
+    u32 next_export = 0;
     for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
+        u32 export_index = cb;
+        bool exported = true;
+        if (export_mask_has_hole) {
+            exported = regs.color_shader_mask.GetMask(cb) != 0;
+            export_index = exported ? next_export++ : 0;
+        }
         const auto& col_buf = regs.color_buffers[cb];
         if (!col_buf || !regs.color_target_mask.GetMask(cb)) {
             // No attachment bound or writing to it is disabled.
@@ -464,7 +486,11 @@ bool PipelineCache::RefreshGraphicsKey() {
         color_buffer.data_format = col_buf.GetDataFmt();
         color_buffer.num_format = col_buf.GetNumberFmt();
         color_buffer.num_conversion = col_buf.GetNumberConversion();
-        color_buffer.export_format = regs.color_export_format.GetFormat(cb);
+        color_buffer.export_format = exported
+                                         ? regs.color_export_format.GetFormat(export_index)
+                                         : AmdGpu::ShaderExportFormat::Zero;
+        color_buffer.export_index = export_index;
+        color_buffer.exported = exported;
         color_buffer.swizzle = col_buf.Swizzle();
 
         const auto& bc = regs.blend_control[cb];

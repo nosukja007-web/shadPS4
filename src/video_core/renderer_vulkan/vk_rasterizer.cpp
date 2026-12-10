@@ -924,8 +924,17 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                     size = unbounded_cap;
                 }
                 if (size != vsharp.GetSize()) {
-                    LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x} base {:#x}",
-                              vsharp.GetSize(), size, stage.pgm_hash, vsharp.base_address);
+                    // Some games hit this on every draw; report each shader once so the log
+                    // does not cost frame time.
+                    static std::mutex clamp_log_mutex;
+                    static std::unordered_set<u64> clamp_logged;
+                    std::scoped_lock lk{clamp_log_mutex};
+                    if (clamp_logged.insert(stage.pgm_hash).second) {
+                        LOG_WARNING(Render,
+                                    "Clamped size from {} to {} for stage {:#x} base {:#x}",
+                                    vsharp.GetSize(), size, stage.pgm_hash,
+                                    vsharp.base_address);
+                    }
                 }
                 VideoCore::ObtainBufferFlags flags = {};
                 if (desc.is_written) {

@@ -157,10 +157,17 @@ TextureCache::~TextureCache() = default;
 
 void TextureCache::ProcessDownloadImages() {
     std::unique_lock lk{download_images_mutex};
+    if (download_images.empty()) {
+        return;
+    }
+    // Record every copy first and wait for the GPU once, instead of a full GPU wait per image.
+    // The downloads still complete before returning, as with synchronous downloads.
     for (const ImageId image_id : download_images) {
-        DownloadImageMemory(image_id, DownloadMemoryFlags::Sync);
+        DownloadImageMemory(image_id, DownloadMemoryFlags::None);
     }
     download_images.clear();
+    scheduler.Finish();
+    scheduler.PopPendingOperations();
 }
 
 void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags flags) {
@@ -741,22 +748,68 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         image_id = cache_id;
     }
 
-    // Try to resolve overlaps (if any)
+    // A single-level image can match exactly while the same memory is also a mip of a mipmapped
+    // image (e.g. a mip rendered as its own target before the full chain existed). Both then
+    // hold that mip, but the chain's readers never see what goes to the separate image, so they
+    // sample a stale or empty mip. Fold the separate image into the chain and use the mip view.
     int view_mip{-1};
     int view_slice{-1};
+    if (image_id && slot_images[image_id].info.resources.levels == 1) {
+        for (const auto& cache_id : image_ids) {
+            if (cache_id == image_id) {
+                continue;
+            }
+            auto& parent = slot_images[cache_id];
+            if (parent.info.resources.levels <= 1 ||
+                parent.info.guest_address >= info.guest_address) {
+                continue;
+            }
+            const s32 mip = info.MipOf(parent.info);
+            if (mip <= 0) {
+                continue;
+            }
+            const s32 slice = info.SliceOf(parent.info, mip);
+            if (slice < 0) {
+                continue;
+            }
+            auto& child = slot_images[image_id];
+            if (child.scale != parent.scale) {
+                continue;
+            }
+            LOG_DEBUG(Render_Vulkan, "Folding {:#x} {}x{} into mip {} of {:#x}",
+                      info.guest_address, info.size.width, info.size.height, mip,
+                      parent.info.guest_address);
+            if (child.HasGpuValidData()) {
+                runtime.CopyMip(&child, &parent, mip, slice);
+            }
+            if (child.binding.is_bound || child.binding.is_target) {
+                child.binding.needs_rebind = 1u;
+            }
+            FreeImage(image_id);
+            image_id = cache_id;
+            view_mip = mip;
+            view_slice = slice;
+            break;
+        }
+    }
+
+    // Try to resolve overlaps (if any)
     if (!image_id) {
         for (const auto& cache_id : image_ids) {
-            view_mip = -1;
-            view_slice = -1;
-
             const auto& merged_info = image_id ? slot_images[image_id].info : info;
             auto [overlap_image_id, overlap_view_mip, overlap_view_slice] =
                 ResolveOverlap(merged_info, desc.type, cache_id, image_id);
-            if (overlap_image_id) {
-                image_id = overlap_image_id;
+            if (!overlap_image_id) {
+                // A chance overlap with an unrelated image must not discard the subresource
+                // location found for the image we already resolved to.
+                continue;
+            }
+            if (overlap_image_id != image_id || overlap_view_mip >= 0 ||
+                overlap_view_slice >= 0) {
                 view_mip = overlap_view_mip;
                 view_slice = overlap_view_slice;
             }
+            image_id = overlap_image_id;
         }
     }
 

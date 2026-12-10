@@ -84,7 +84,34 @@ Id EmitConvertF16F32(EmitContext& ctx, Id value) {
 }
 
 Id EmitConvertF32F16(EmitContext& ctx, Id value) {
-    return ctx.OpFConvert(ctx.F32[1], value);
+    // Decode the half with integer ops instead of OpFConvert. When the half came from a
+    // float->half conversion in the same shader (v_cvt_pkrtz then v_cvt_f32_f16), some drivers
+    // fold the pair away and lose the rounding. The game may store the same half bits to memory
+    // and read them in a later pass, which then no longer matches (EQUAL depth tests fail).
+    const Id bits = ctx.OpUConvert(ctx.U32[1], ctx.OpBitcast(ctx.U16, value));
+    const Id sign = ctx.OpShiftLeftLogical(
+        ctx.U32[1], ctx.OpBitwiseAnd(ctx.U32[1], bits, ctx.ConstU32(0x8000U)), ctx.ConstU32(16U));
+    const Id exp = ctx.OpBitFieldUExtract(ctx.U32[1], bits, ctx.ConstU32(10U), ctx.ConstU32(5U));
+    const Id mant = ctx.OpBitwiseAnd(ctx.U32[1], bits, ctx.ConstU32(0x3ffU));
+    // Normal: rebias the exponent (127 - 15 = 112).
+    const Id normal = ctx.OpBitwiseOr(
+        ctx.U32[1],
+        ctx.OpShiftLeftLogical(ctx.U32[1], ctx.OpIAdd(ctx.U32[1], exp, ctx.ConstU32(112U)),
+                               ctx.ConstU32(23U)),
+        ctx.OpShiftLeftLogical(ctx.U32[1], mant, ctx.ConstU32(13U)));
+    // Inf/NaN.
+    const Id special = ctx.OpBitwiseOr(
+        ctx.U32[1], ctx.ConstU32(0x7f800000U),
+        ctx.OpShiftLeftLogical(ctx.U32[1], mant, ctx.ConstU32(13U)));
+    // Zero/denormal: mant * 2^-24, exact in f32.
+    const Id denorm = ctx.OpBitcast(
+        ctx.U32[1], ctx.OpFMul(ctx.F32[1], ctx.OpConvertUToF(ctx.F32[1], mant),
+                               ctx.Constant(ctx.F32[1], 5.9604644775390625e-8f)));
+    const Id magnitude = ctx.OpSelect(
+        ctx.U32[1], ctx.OpIEqual(ctx.U1[1], exp, ctx.ConstU32(0U)), denorm,
+        ctx.OpSelect(ctx.U32[1], ctx.OpIEqual(ctx.U1[1], exp, ctx.ConstU32(31U)), special,
+                     normal));
+    return ctx.OpBitcast(ctx.F32[1], ctx.OpBitwiseOr(ctx.U32[1], sign, magnitude));
 }
 
 Id EmitConvertF32F64(EmitContext& ctx, Id value) {

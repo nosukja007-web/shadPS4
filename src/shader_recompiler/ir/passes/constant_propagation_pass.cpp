@@ -601,8 +601,9 @@ void ConstantPropagation(IR::Block& block, IR::Inst& inst) {
         return FoldCompositeConstruct(inst, IR::Opcode::CompositeExtractU32x3);
     case IR::Opcode::CompositeConstructU32x4:
         return FoldCompositeConstruct(inst, IR::Opcode::CompositeExtractU32x4);
-    case IR::Opcode::ConvertF32F16:
-        return FoldConvert(inst, IR::Opcode::ConvertF16F32);
+    // ConvertF32F16(ConvertF16F32(x)) is not folded: the round trip through half precision
+    // rounds x, and games rely on that (e.g. a depth prepass and an EQUAL-tested pass must
+    // produce bit-identical positions).
     case IR::Opcode::ConvertF16F32:
         return FoldConvert(inst, IR::Opcode::ConvertF32F16);
     case IR::Opcode::DiscardCond:

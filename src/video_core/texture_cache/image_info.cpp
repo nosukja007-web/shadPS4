@@ -291,6 +291,14 @@ s32 ImageInfo::SliceOf(const ImageInfo& info, s32 mip) const {
         return -1;
     }
 
+    // A single-layer view that starts at the mip base is slice 0 of that mip. Its guest size
+    // may not be a multiple of the slice size: a color buffer's size comes from its slice
+    // registers and can cover more than the mip it renders into.
+    if (resources.layers == 1 &&
+        guest_address == info.guest_address + info.mips_layout[mip].offset) {
+        return 0;
+    }
+
     // Check for size alignment.
     const u32 slice_size = info.mips_layout[mip].size / info.resources.layers;
     if (guest_size % slice_size != 0) {
