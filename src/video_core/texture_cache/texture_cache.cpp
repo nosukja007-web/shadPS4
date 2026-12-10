@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <algorithm>
 #include <limits>
 #include <xxhash.h>
@@ -158,6 +159,21 @@ TextureCache::~TextureCache() = default;
 void TextureCache::ProcessDownloadImages() {
     std::unique_lock lk{download_images_mutex};
     if (download_images.empty()) {
+        return;
+    }
+    // Submit the copies and let the priority-ops thread write them to guest memory once the GPU
+    // is done, instead of stalling the command processor until the GPU is idle on every submit.
+    // SHADPS4_ASYNC_IMAGE_DL=0 restores the synchronous path.
+    static const bool async_downloads = [] {
+        const char* env = std::getenv("SHADPS4_ASYNC_IMAGE_DL");
+        return !(env && env[0] == '0');
+    }();
+    if (async_downloads) {
+        for (const ImageId image_id : download_images) {
+            DownloadImageMemory(image_id, DownloadMemoryFlags::Priority);
+        }
+        download_images.clear();
+        scheduler.Flush();
         return;
     }
     // Record every copy first and wait for the GPU once, instead of a full GPU wait per image.
