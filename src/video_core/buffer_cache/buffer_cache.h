@@ -150,6 +150,9 @@ private:
                            bool is_texel_buffer);
 
     bool SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_addr, u32 size);
+    /// Copies GPU-written images overlapping [device_addr, +size) into the arena, so buffer reads
+    /// of render target / storage image memory see what the GPU drew.
+    bool SyncStaleImagesToArena(const Buffer* arena, VAddr device_addr, u64 size);
 
     const Vulkan::Instance& instance;
     Vulkan::Scheduler& scheduler;

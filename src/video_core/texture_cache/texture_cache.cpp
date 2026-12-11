@@ -928,6 +928,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
             image.usage.storage = 1u;
         }
         image.flags |= ImageFlagBits::GpuModified;
+        MarkArenaStale(image_id, image);
         if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
             image.info.guest_address != 0) {
             std::unique_lock lk{download_images_mutex};
@@ -966,6 +967,7 @@ void TextureCache::UnregisterMeta(VAddr address, u64 owner_uid) {
 ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
     image.flags |= ImageFlagBits::GpuModified;
+    MarkArenaStale(image_id, image);
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
         std::unique_lock lk{download_images_mutex};
         download_images.emplace(image_id);
@@ -1008,6 +1010,7 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
 ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
     image.flags |= ImageFlagBits::GpuModified;
+    MarkArenaStale(image_id, image);
     image.usage.depth_target = 1u;
     UpdateImage(image_id);
 

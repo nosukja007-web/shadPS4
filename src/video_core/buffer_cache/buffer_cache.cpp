@@ -220,8 +220,16 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const bool is_texel_buffer = True(flags & ObtainBufferFlags::IsTexelBuffer);
     const bool skip_stream_buffer = True(flags & ObtainBufferFlags::IgnoreStreamBuffer);
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
+    const auto has_stale_image = [&] {
+        bool found = false;
+        texture_cache.ForEachImageInRegion(device_addr, size, [&](ImageId, Image& image) {
+            found = True(image.flags & ImageFlagBits::ArenaStale);
+            return found;
+        });
+        return found;
+    };
     if (!is_written && !skip_stream_buffer && size <= STREAM_THRESHOLD &&
-        !IsRegionGpuModified(device_addr, size)) {
+        !IsRegionGpuModified(device_addr, size) && !has_stale_image()) {
         const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
         memory->CopySparseMemory(device_addr, data, size);
         stream_buffer.Commit();
@@ -239,10 +247,81 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         }
     }
     SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
+    SyncStaleImagesToArena(arena, device_addr, size);
     if (is_written) {
         gpu_modified_ranges.Add(device_addr, size);
     }
     return {arena, arena->Offset(device_addr)};
+}
+
+bool BufferCache::SyncStaleImagesToArena(const Buffer* arena, VAddr device_addr, u64 size) {
+    static const bool disabled = [] {
+        const char* env = std::getenv("SHADPS4_IMAGE_TO_BUFFER");
+        return env && env[0] == '0';
+    }();
+    if (disabled) {
+        return false;
+    }
+    boost::container::small_vector<ImageId, 4> stale;
+    texture_cache.ForEachImageInRegion(device_addr, size, [&](ImageId image_id, Image& image) {
+        if (True(image.flags & ImageFlagBits::ArenaStale)) {
+            stale.push_back(image_id);
+        }
+    });
+    bool synced = false;
+    for (const ImageId image_id : stale) {
+        Image& image = texture_cache.GetImage(image_id);
+        const VAddr image_addr = image.info.guest_address;
+        const u64 image_size = image.info.guest_size;
+        // Only images whose contents are newer than memory and can be stored back bit-exact.
+        if (!image.CanBeDownloaded() || image.IsScaled() || image_size == 0 ||
+            image_addr < arena->cpu_addr ||
+            image_addr + image_size > arena->cpu_addr + arena->size_bytes) {
+            image.flags &= ~ImageFlagBits::ArenaStale;
+            continue;
+        }
+        image.flags &= ~ImageFlagBits::ArenaStale;
+
+        const u64 first_block = image_addr >> block_shift;
+        const u64 last_block = (image_addr + image_size - 1) >> block_shift;
+        EnsureResident(arena, first_block, last_block);
+        // Upload pending CPU writes in the image range first so they don't overwrite the copy.
+        SynchronizeMemory(arena, image_addr, static_cast<u32>(image_size), false, false);
+
+        boost::container::small_vector<vk::BufferImageCopy, 8> copies;
+        for (u32 mip = 0; mip < image.info.resources.levels; ++mip) {
+            const u32 width = std::max(image.info.size.width >> mip, 1u);
+            const u32 height = std::max(image.info.size.height >> mip, 1u);
+            const u32 depth =
+                image.info.props.is_volume ? std::max(image.info.size.depth >> mip, 1u) : 1u;
+            const auto [mip_size, mip_pitch, mip_height, mip_offset] = image.info.mips_layout[mip];
+            copies.push_back(vk::BufferImageCopy{
+                .bufferOffset = mip_offset,
+                .bufferRowLength = mip_pitch,
+                .bufferImageHeight = mip_height,
+                .imageSubresource{
+                    .aspectMask = image.aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
+                    .mipLevel = mip,
+                    .baseArrayLayer = 0,
+                    .layerCount = image.info.resources.layers,
+                },
+                .imageOffset = {0, 0, 0},
+                .imageExtent = {mip_pitch ? std::min<u32>(mip_pitch, width) : width,
+                                mip_height ? std::min<u32>(mip_height, height) : height, depth},
+            });
+        }
+        static u32 log_count = 0;
+        if (log_count < 32) {
+            ++log_count;
+            LOG_INFO(Render_Vulkan,
+                     "Image->buffer sync {:#x} size={:#x} {}x{} {} tiled={} (bind [{:#x},+{:#x}))",
+                     image_addr, image_size, image.info.size.width, image.info.size.height,
+                     vk::to_string(image.info.pixel_format), static_cast<bool>(image.info.props.is_tiled), device_addr, size);
+        }
+        texture_cache.GetTileManager().TileImage(image, copies, arena, arena->Offset(image_addr));
+        synced = true;
+    }
+    return synced;
 }
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size) {

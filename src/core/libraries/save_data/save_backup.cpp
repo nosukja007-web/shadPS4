@@ -210,11 +210,24 @@ bool NewRequest(Libraries::UserService::OrbisUserServiceUserId user_id, std::str
     }
     {
         std::scoped_lock lk{g_backup_queue_mutex};
-        for (const auto& it : g_backup_queue) {
-            if (it.dir_name == dir_name) {
-                LOG_TRACE(Lib_SaveData, "Backup request to {} ignored. Already queued", dir_name);
-                return false;
+        for (auto it = g_backup_queue.begin(); it != g_backup_queue.end(); ++it) {
+            if (it->dir_name != dir_name) {
+                continue;
             }
+            if (it->origin == OrbisSaveDataEventType::__DO_NOT_SAVE &&
+                origin != OrbisSaveDataEventType::__DO_NOT_SAVE) {
+                // A silent backup (e.g. from a save memory write) is already queued, but this
+                // request must produce an event for sceSaveDataGetEventResult (games such as
+                // Monster Hunter: World wait for the SAVE_DATA_MEMORY_SYNC event).
+                if (it == g_backup_queue.begin()) {
+                    // The front entry may already be running with its own copy; queue a new one.
+                    break;
+                }
+                it->origin = origin;
+                return true;
+            }
+            LOG_TRACE(Lib_SaveData, "Backup request to {} ignored. Already queued", dir_name);
+            return false;
         }
         g_backup_queue.push_back(BackupRequest{
             .user_id = user_id,

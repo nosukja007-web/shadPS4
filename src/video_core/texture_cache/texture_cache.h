@@ -126,6 +126,21 @@ public:
     /// Marks all images as maybe GPU dirty within the provided range.
     void MarkAsMaybeGpuDirty(VAddr addr, size_t size);
 
+    /// Marks the image as newer than its memory in the buffer arena. Overlapping images are
+    /// superseded by this write, so they stop being candidates for an image-to-buffer sync.
+    void MarkArenaStale(ImageId image_id, Image& image) {
+        if (True(image.flags & ImageFlagBits::ArenaStale)) {
+            return;
+        }
+        image.flags |= ImageFlagBits::ArenaStale;
+        ForEachImageInRegion(image.info.guest_address, image.info.guest_size,
+                             [image_id](ImageId other_id, Image& other) {
+                                 if (other_id != image_id) {
+                                     other.flags &= ~ImageFlagBits::ArenaStale;
+                                 }
+                             });
+    }
+
     /// Evicts any images that overlap the unmapped range.
     void UnmapMemory(VAddr cpu_addr, size_t size);
 

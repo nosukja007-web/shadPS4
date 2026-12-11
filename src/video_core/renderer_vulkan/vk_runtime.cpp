@@ -320,7 +320,7 @@ void Runtime::UploadScaledImage(VideoCore::Image* dst, const VideoCore::Buffer* 
     }
     scheduler.DeferOperation([staging = std::move(staging)] {});
 
-    dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    dst->flags &= ~(VideoCore::ImageFlagBits::Dirty | VideoCore::ImageFlagBits::ArenaStale);
 }
 
 void Runtime::DownloadScaledImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
@@ -391,7 +391,9 @@ void Runtime::BlitScaledImage(VideoCore::Image* src, VideoCore::Image* dst) {
                                         dst->GetImage(), vk::ImageLayout::eTransferDstOptimal,
                                         blits, ScaleFilter(dst));
 
-    dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
+    if (True(src->flags & VideoCore::ImageFlagBits::GpuModified)) {
+        dst->flags |= VideoCore::ImageFlagBits::GpuModified | VideoCore::ImageFlagBits::ArenaStale;
+    }
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
@@ -426,7 +428,7 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
                      vk::AccessFlagBits2::eTransferRead);
     }
 
-    dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    dst->flags &= ~(VideoCore::ImageFlagBits::Dirty | VideoCore::ImageFlagBits::ArenaStale);
 }
 
 void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
@@ -559,7 +561,9 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
     cmdbuf.copyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
                      vk::ImageLayout::eTransferDstOptimal, regions);
 
-    dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
+    if (True(src->flags & VideoCore::ImageFlagBits::GpuModified)) {
+        dst->flags |= VideoCore::ImageFlagBits::GpuModified | VideoCore::ImageFlagBits::ArenaStale;
+    }
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
@@ -632,7 +636,9 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
     cmdbuf.copyBufferToImage(buffer->Handle(), dst->GetImage(),
                              vk::ImageLayout::eTransferDstOptimal, buffer_copies);
 
-    dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
+    if (True(src->flags & VideoCore::ImageFlagBits::GpuModified)) {
+        dst->flags |= VideoCore::ImageFlagBits::GpuModified | VideoCore::ImageFlagBits::ArenaStale;
+    }
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
@@ -687,7 +693,9 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
     cmdbuf.copyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
                      vk::ImageLayout::eTransferDstOptimal, image_copy);
 
-    dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
+    if (True(src->flags & VideoCore::ImageFlagBits::GpuModified)) {
+        dst->flags |= VideoCore::ImageFlagBits::GpuModified | VideoCore::ImageFlagBits::ArenaStale;
+    }
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
@@ -782,7 +790,7 @@ void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
     cmdbuf.copyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
                      vk::ImageLayout::eTransferDstOptimal, region);
 
-    dst->flags |= VideoCore::ImageFlagBits::GpuModified;
+    dst->flags |= VideoCore::ImageFlagBits::GpuModified | VideoCore::ImageFlagBits::ArenaStale;
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
@@ -861,7 +869,7 @@ void Runtime::CopyStencilToColor(VideoCore::Image* src, VideoCore::Image* dst) {
     AccessBuffer(copy_ref.buffer, copy_ref.offset, copy_size, vk::PipelineStageFlagBits2::eCopy,
                  vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite);
 
-    dst->flags |= VideoCore::ImageFlagBits::GpuModified;
+    dst->flags |= VideoCore::ImageFlagBits::GpuModified | VideoCore::ImageFlagBits::ArenaStale;
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
@@ -930,7 +938,7 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
                             vk::ImageLayout::eTransferDstOptimal, region);
     }
 
-    dst->flags |= VideoCore::ImageFlagBits::GpuModified;
+    dst->flags |= VideoCore::ImageFlagBits::GpuModified | VideoCore::ImageFlagBits::ArenaStale;
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
@@ -1008,7 +1016,7 @@ void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRang
     cmdbuf.clearColorImage(dst->GetImage(), vk::ImageLayout::eTransferDstOptimal, clear_value.color,
                            vk_range);
 
-    dst->flags |= VideoCore::ImageFlagBits::GpuModified;
+    dst->flags |= VideoCore::ImageFlagBits::GpuModified | VideoCore::ImageFlagBits::ArenaStale;
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
