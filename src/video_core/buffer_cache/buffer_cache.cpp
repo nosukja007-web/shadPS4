@@ -274,7 +274,9 @@ bool BufferCache::SyncStaleImagesToArena(const Buffer* arena, VAddr device_addr,
         const VAddr image_addr = image.info.guest_address;
         const u64 image_size = image.info.guest_size;
         // Only images whose contents are newer than memory and can be stored back bit-exact.
+        // A Dirty image is older than memory (it is about to be re-uploaded from it).
         if (!image.CanBeDownloaded() || image.IsScaled() || image_size == 0 ||
+            True(image.flags & ImageFlagBits::Dirty) ||
             image_addr < arena->cpu_addr ||
             image_addr + image_size > arena->cpu_addr + arena->size_bytes) {
             image.flags &= ~ImageFlagBits::ArenaStale;
@@ -325,7 +327,15 @@ bool BufferCache::SyncStaleImagesToArena(const Buffer* arena, VAddr device_addr,
 }
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size) {
-    if (IsRegionGpuModified(device_addr, size)) {
+    // Another image the GPU wrote into this memory (e.g. one mip of a chain bound on its own)
+    // has to be stored to the arena first, or the upload reads stale guest memory.
+    bool has_stale_image = false;
+    texture_cache.ForEachImageInRegion(device_addr, size, [&](ImageId, Image& image) {
+        has_stale_image = True(image.flags & ImageFlagBits::ArenaStale) &&
+                          False(image.flags & ImageFlagBits::Dirty);
+        return has_stale_image;
+    });
+    if (has_stale_image || IsRegionGpuModified(device_addr, size)) {
         return ObtainBuffer(device_addr, size);
     }
     const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached,

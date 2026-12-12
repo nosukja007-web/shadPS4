@@ -777,11 +777,13 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             }
             auto& parent = slot_images[cache_id];
             if (parent.info.resources.levels <= 1 ||
-                parent.info.guest_address >= info.guest_address) {
+                parent.info.guest_address > info.guest_address) {
                 continue;
             }
+            // Mip 0 shares the chain's base address (e.g. a depth pyramid written one level per
+            // storage image, then read as a whole chain).
             const s32 mip = info.MipOf(parent.info);
-            if (mip <= 0) {
+            if (mip < 0 || (mip == 0 && parent.info.guest_address != info.guest_address)) {
                 continue;
             }
             const s32 slice = info.SliceOf(parent.info, mip);

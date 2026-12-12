@@ -233,7 +233,8 @@ s32 ImageInfo::MipOf(const ImageInfo& info) const {
         const u32 slice_size = mip_size / info.resources.layers;
         if (guest_address >= mip_base && guest_address < mip_end &&
             (guest_address - mip_base) % slice_size == 0 &&
-            (pitch >> this_dim) == (mip_pitch >> info_dim)) {
+            ((pitch >> this_dim) == (mip_pitch >> info_dim) ||
+             (props.is_pow2 && mips_layout[0].pitch == mip_pitch))) {
             mip = m;
             break;
         }
@@ -287,7 +288,11 @@ s32 ImageInfo::SliceOf(const ImageInfo& info, s32 mip) const {
     const auto this_w = std::max(size.width >> this_dim, 1u);
     const auto this_h = std::max(size.height >> this_dim, 1u);
     const auto this_p = std::max(pitch >> this_dim, 1u);
-    if ((this_w != mip_w) || (this_h != mip_h) || (this_p != mip_p)) {
+    // A pow2-padded image's pitch field holds the unpadded width; its memory layout uses the
+    // padded pitch, which is what a mip of a pow2-padded chain is laid out with.
+    const bool pitch_ok =
+        this_p == mip_p || (props.is_pow2 && mips_layout[0].pitch == info.mips_layout[mip].pitch);
+    if ((this_w != mip_w) || (this_h != mip_h) || !pitch_ok) {
         return -1;
     }
 

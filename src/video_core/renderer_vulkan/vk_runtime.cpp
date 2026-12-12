@@ -654,7 +654,9 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
     const auto src_dim = src->info.props.is_block ? 2 : 0;
     ASSERT(mip_block_w == (src->info.size.width >> src_dim));
     ASSERT(mip_block_h == (src->info.size.height >> src_dim));
-    ASSERT(mip_block_p == (src->info.pitch >> src_dim));
+    ASSERT(mip_block_p == (src->info.pitch >> src_dim) ||
+           (src->info.props.is_pow2 &&
+            dst->info.mips_layout[mip].pitch == src->info.mips_layout[0].pitch));
 
     const auto [src_layers, dst_layers] =
         SanitizeCopyLayers(src->info, dst->info, src->info.size.depth);
