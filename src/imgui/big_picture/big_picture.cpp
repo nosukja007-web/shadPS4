@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cfloat>
 #include <fstream>
 #include <stb_image.h>
 
@@ -24,7 +25,7 @@
 
 namespace BigPictureMode {
 
-constexpr float gameImageSize = 200.f;
+constexpr float listImageSize = 110.f;
 
 bool done = false;
 bool showSettings = false;
@@ -69,36 +70,29 @@ std::filesystem::path UpdateChecker(const std::string sceItem, std::filesystem::
 }
 
 void SetGameIcons(std::vector<IconInfo>& gameIcons) {
-    ImGuiStyle& style = ImGui::GetStyle();
-    const float maxAvailableWidth = ImGui::GetContentRegionAvail().x;
-    const float itemSpacing = style.ItemSpacing.x; // already scaled
-    const float padding = 10.0f * uiScale;
-    float rowContentWidth = gameImageSize * uiScale + itemSpacing;
+    // One game per row: icon on the left, title (and serial) on the right.
+    const float imageSize = listImageSize * uiScale;
+    const float pad = 8.0f * uiScale;
+    const float rowHeight = imageSize + pad * 2.0f;
+    const float rowWidth = ImGui::GetContentRegionAvail().x;
+    const float titleSize = ImGui::GetFontSize() * 1.15f;
+    const float serialSize = ImGui::GetFontSize() * 0.8f;
+    ImFont* font = ImGui::GetFont();
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    const ImU32 titleColor = ImGui::GetColorU32(ImGuiCol_Text);
+    const ImU32 serialColor = ImGui::GetColorU32(ImGuiCol_TextDisabled);
 
     for (int i = 0; i < gameIcons.size(); i++) {
-        ImGui::BeginGroup();
-        std::string ButtonName = "Button" + std::to_string(i);
-        const char* ButtonNameChar = ButtonName.c_str();
+        ImGui::PushID(i);
+        const ImVec2 rowPos = ImGui::GetCursorScreenPos();
 
-        bool buttonFocused = (ImGui::GetID(ButtonNameChar) == ImGui::GetFocusID());
-        if (buttonFocused) {
-            ImGui::PushStyleColor(ImGuiCol_Button,
-                                  ImGui::GetStyle().Colors[ImGuiCol_ButtonHovered]);
-        }
-
-        ImTextureID id = gameIcons[i].textureId;
-        if (id != nullptr) {
-            if (ImGui::ImageButton(ButtonNameChar, id,
-                                   ImVec2(gameImageSize * uiScale, gameImageSize * uiScale))) {
-                done = true;
-                Core::FileSys::MntPoints::ignore_game_patches =
-                    ImGui::IsKeyDown(ImGuiKey::ImGuiKey_LeftCtrl);
-                runEbootPath = gameIcons[i].ebootPath;
-            }
-        }
-
-        if (buttonFocused) {
-            ImGui::PopStyleColor();
+        const bool rowFocused = (ImGui::GetID("##row") == ImGui::GetFocusID());
+        if (ImGui::Selectable("##row", rowFocused, ImGuiSelectableFlags_None,
+                              ImVec2(rowWidth, rowHeight))) {
+            done = true;
+            Core::FileSys::MntPoints::ignore_game_patches =
+                ImGui::IsKeyDown(ImGuiKey::ImGuiKey_LeftCtrl);
+            runEbootPath = gameIcons[i].ebootPath;
         }
 
         // Scroll to item only when newly-focused
@@ -110,19 +104,35 @@ void SetGameIcons(std::vector<IconInfo>& gameIcons) {
             gameIcons[i].focusState = ImGui::IsItemFocused();
         }
 
-        ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + gameImageSize * uiScale);
-        ImGui::TextWrapped("%s", gameIcons[i].title.c_str());
-        ImGui::PopTextWrapPos();
-        ImGui::EndGroup();
+        // Only draw rows that are on screen
+        if (ImGui::IsItemVisible()) {
+            const ImVec2 imageMin(rowPos.x + pad, rowPos.y + pad);
+            const ImVec2 imageMax(imageMin.x + imageSize, imageMin.y + imageSize);
+            if (gameIcons[i].textureId != nullptr) {
+                drawList->AddImage(gameIcons[i].textureId, imageMin, imageMax);
+            }
 
-        // Use same line if content fits horizontally, move to next line if not
-        rowContentWidth += (gameImageSize * uiScale + itemSpacing * 2 + padding);
-        if (rowContentWidth < maxAvailableWidth) {
-            ImGui::SameLine(0.0f, padding);
-        } else {
-            ImGui::Dummy(ImVec2(0.0f, padding));
-            rowContentWidth = gameImageSize * uiScale + itemSpacing;
+            const float textX = imageMax.x + pad * 3.0f;
+            const float textWidth = std::max(rowPos.x + rowWidth - pad - textX, 1.0f);
+            const char* title = gameIcons[i].title.c_str();
+            const char* serial = gameIcons[i].serial.c_str();
+            const ImVec2 titleDim = font->CalcTextSizeA(titleSize, FLT_MAX, textWidth, title);
+            const float serialHeight = gameIcons[i].serial.empty() ? 0.0f : serialSize + pad;
+            const float textHeight = std::min(titleDim.y + serialHeight, rowHeight - pad * 2.0f);
+            float textY = rowPos.y + (rowHeight - textHeight) * 0.5f;
+            const ImVec4 clip(textX, rowPos.y + pad, rowPos.x + rowWidth - pad,
+                              rowPos.y + rowHeight - pad);
+
+            drawList->AddText(font, titleSize, ImVec2(textX, textY), titleColor, title, nullptr,
+                              textWidth, &clip);
+            if (!gameIcons[i].serial.empty()) {
+                textY += titleDim.y + pad;
+                drawList->AddText(font, serialSize, ImVec2(textX, textY), serialColor, serial,
+                                  nullptr, 0.0f, &clip);
+            }
         }
+
+        ImGui::PopID();
     }
 }
 
