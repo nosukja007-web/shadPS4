@@ -1059,10 +1059,92 @@ void TextureCache::AssociateStencil(ImageId depth_id, const ImageInfo& depth_inf
         info.size = depth_info.size;
         stencil_id = slot_images.Insert(instance, runtime, slot_image_views, info);
         RegisterImage(stencil_id);
+        // The placeholder only tracks guest writes to the stencil plane; until something
+        // writes it, the depth image's stencil aspect is the authoritative copy.
+        slot_images[stencil_id].flags &= ~ImageFlagBits::Dirty;
     }
     Image& stencil_image = slot_images[stencil_id];
     TouchImage(stencil_image);
     stencil_image.AssociateDepth(depth_id, slot_images[depth_id].image_uid);
+
+    // A shader (or DMA) wrote the stencil plane as raw memory, e.g. a compute "memset" used to
+    // clear stencil. Vulkan keeps stencil only in the depth image, so pull the new plane in.
+    if (True(stencil_image.flags & ImageFlagBits::GpuDirty)) {
+        stencil_image.flags &= ~ImageFlagBits::Dirty;
+        static const bool disabled = [] {
+            const char* env = std::getenv("SHADPS4_STENCIL_MEM_SYNC");
+            return env && env[0] == '0';
+        }();
+        if (!disabled) {
+            UploadStencilFromMemory(depth_id, depth_info);
+        }
+    }
+}
+
+void TextureCache::UploadStencilFromMemory(ImageId depth_id, const ImageInfo& depth_info) {
+    Image& depth_image = slot_images[depth_id];
+    if (!(depth_image.aspect_mask & vk::ImageAspectFlagBits::eStencil) ||
+        depth_image.info.num_samples > 1 || depth_info.stencil_size == 0) {
+        return;
+    }
+
+    // Describe the stencil plane as an 8-bit surface with the depth buffer's tiling.
+    ImageInfo info = depth_image.info;
+    info.props = {};
+    info.props.is_tiled = depth_image.info.props.is_tiled;
+    info.pixel_format = vk::Format::eR8Unorm;
+    info.num_bits = 8;
+    info.num_samples = 1;
+    info.meta_info = {};
+    info.guest_address = depth_info.stencil_addr;
+    info.guest_size = depth_info.stencil_size;
+    info.resources.levels = 1;
+    info.mips_layout = {};
+    info.mips_layout[0] = MipInfo(depth_info.stencil_size, depth_image.info.pitch,
+                                  depth_image.info.mips_layout[0].height, 0);
+
+    const u32 width = depth_image.info.size.width;
+    const u32 height = depth_image.info.size.height;
+    const u32 row = info.pitch ? std::min<u32>(info.pitch, width) : width;
+    const u32 rows = info.mips_layout[0].height ? std::min<u32>(info.mips_layout[0].height, height)
+                                                : height;
+    const vk::BufferImageCopy copy = {
+        .bufferOffset = 0,
+        .bufferRowLength = info.pitch,
+        .bufferImageHeight = info.mips_layout[0].height,
+        .imageSubresource{
+            .aspectMask = vk::ImageAspectFlagBits::eStencil,
+            .mipLevel = 0,
+            .baseArrayLayer = 0,
+            .layerCount = depth_image.info.resources.layers,
+        },
+        .imageOffset = {0, 0, 0},
+        .imageExtent = {row, rows, 1},
+    };
+
+    scheduler.EndRendering();
+    const auto [in_buffer, in_offset] =
+        buffer_cache.ObtainBufferForImage(info.guest_address, info.guest_size);
+    const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, info);
+    vk::BufferImageCopy final_copy = copy;
+    final_copy.bufferOffset += offset;
+
+    // UploadImage clears Dirty/ArenaStale on the destination; the depth aspect is untouched here,
+    // so keep the depth image's own state.
+    const auto saved_flags = depth_image.flags;
+    runtime.UploadImage(&depth_image, buffer, std::span{&final_copy, 1});
+    depth_image.flags = saved_flags;
+    depth_image.write_tick++;
+
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LOG_INFO(Render_Vulkan,
+                 "Synced stencil plane {:#x} (size {:#x}) from memory into depth image {:#x} "
+                 "{}x{}",
+                 info.guest_address, info.guest_size, depth_image.info.guest_address, width,
+                 height);
+    }
 }
 
 ImageId TextureCache::GetStencilColorCopy(ImageId depth_id) {

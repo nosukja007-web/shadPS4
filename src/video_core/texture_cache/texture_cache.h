@@ -165,6 +165,9 @@ public:
     /// Links the stencil plane of a depth surface to its depth image.
     void AssociateStencil(ImageId depth_id, const ImageInfo& depth_info);
 
+    /// Uploads the guest stencil plane (written as raw memory) into the stencil aspect.
+    void UploadStencilFromMemory(ImageId depth_id, const ImageInfo& depth_info);
+
     /// Returns an R8 color image holding a copy of the stencil aspect of depth image depth_id,
     /// refreshing the copy if the depth image may have been written since the last copy.
     /// Used when a shader reads the stencil plane through a float-class T#, as Vulkan only
