@@ -84,6 +84,11 @@ public:
         return features.samplerAnisotropy;
     }
 
+    /// Returns true if min/max sampler reduction (samplerFilterMinmax) is supported
+    bool IsSamplerFilterMinmaxSupported() const {
+        return vk12_features.samplerFilterMinmax;
+    }
+
     /// Returns true if depth bounds testing is supported
     bool IsDepthBoundsSupported() const {
         return features.depthBounds;

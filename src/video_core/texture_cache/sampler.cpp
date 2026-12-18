@@ -43,8 +43,28 @@ Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sample
         }
     }();
 
-    const vk::SamplerCreateInfo sampler_ci = {
+    // GCN S# filter_mode selects a min/max reduction of the filter footprint (used e.g. for
+    // conservative depth downsampling). Vulkan forbids it together with depth compare.
+    const auto reduction_mode = LiverpoolToVK::FilterMode(sampler.filter_mode);
+    const bool use_reduction = reduction_mode != vk::SamplerReductionMode::eWeightedAverage &&
+                               !is_depth && instance.IsSamplerFilterMinmaxSupported();
+    if (reduction_mode != vk::SamplerReductionMode::eWeightedAverage) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LOG_INFO(Render_Vulkan, "Sampler min/max reduction mode {} requested (applied: {})",
+                     static_cast<u32>(sampler.filter_mode.Value()), use_reduction);
+        }
+    }
+    const vk::SamplerReductionModeCreateInfo reduction_ci = {
         .pNext = custom_color ? &*custom_color : nullptr,
+        .reductionMode = reduction_mode,
+    };
+
+    const vk::SamplerCreateInfo sampler_ci = {
+        .pNext = use_reduction
+                     ? static_cast<const void*>(&reduction_ci)
+                     : (custom_color ? static_cast<const void*>(&*custom_color) : nullptr),
         .magFilter = LiverpoolToVK::Filter(sampler.xy_mag_filter),
         .minFilter = LiverpoolToVK::Filter(sampler.xy_min_filter),
         .mipmapMode = LiverpoolToVK::MipFilter(sampler.mip_filter),
