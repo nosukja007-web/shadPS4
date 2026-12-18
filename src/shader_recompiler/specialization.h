@@ -48,6 +48,9 @@ struct ImageSpecialization {
     bool is_integer = false;
     bool is_storage = false;
     bool is_srgb = false;
+    // A slot can hold a normal T# or an FMask T#. They compile differently (FMask reads are
+    // patched to an identity mapping and not bound), so they must not share a permutation.
+    bool is_fmask = false;
     AmdGpu::CompMapping dst_select{};
     AmdGpu::NumberConversion num_conversion{};
     // FIXME any pipeline cache changes needed?
@@ -132,6 +135,7 @@ struct StageSpecialization {
                      [&](auto& spec, const auto& desc, AmdGpu::Image sharp) {
                          spec.type = sharp.GetViewType(desc.is_array);
                          spec.is_integer = AmdGpu::IsInteger(sharp.GetNumberFmt());
+                         spec.is_fmask = AmdGpu::IsFmask(sharp.GetDataFmt());
                          spec.is_storage = desc.is_written;
                          if (spec.is_storage) {
                              spec.dst_select = sharp.DstSelect();
