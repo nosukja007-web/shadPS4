@@ -21,6 +21,12 @@
 
 namespace AmdGpu {
 
+// Diagnostics: SHADPS4_PM4_TRACE=1 logs submits, fences, data writes and memory waits.
+static bool Pm4Trace() {
+    static const bool on = std::getenv("SHADPS4_PM4_TRACE") != nullptr;
+    return on;
+}
+
 static const char* dcb_task_name{"DCB_TASK"};
 static const char* ccb_task_name{"CCB_TASK"};
 
@@ -162,6 +168,10 @@ void Liverpool::Process(std::stop_token stoken) {
 
             if (task.done()) {
                 task.destroy();
+                if (Pm4Trace()) {
+                    LOG_INFO(Render, "PM4T queue {} task done, num_submits={}", curr_qid,
+                             num_submits.load());
+                }
 
                 std::scoped_lock lock{queue.m_access};
                 queue.submits.pop();
@@ -704,6 +714,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
             }
             case PM4ItOpcode::EventWriteEos: {
                 const auto* event_eos = reinterpret_cast<const PM4CmdEventWriteEos*>(header);
+                if (Pm4Trace()) {
+                    LOG_INFO(Render, "PM4T gfx EOS cmd={}", u32(event_eos->command.Value()));
+                }
                 if (rasterizer) {
                     rasterizer->OnFence();
                 }
@@ -723,6 +736,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
             }
             case PM4ItOpcode::EventWriteEop: {
                 const auto* event_eop = reinterpret_cast<const PM4CmdEventWriteEop*>(header);
+                if (Pm4Trace()) {
+                    LOG_INFO(Render, "PM4T gfx EOP addr={} data_sel={} int_sel={} data={:#x}",
+                             fmt::ptr(event_eop->Address<u32>()), u32(event_eop->data_sel.Value()),
+                             u32(event_eop->int_sel.Value()), event_eop->DataQWord());
+                }
                 if (rasterizer) {
                     rasterizer->OnFence();
                 }
@@ -776,6 +794,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 ASSERT(write_data->dst_sel.Value() == 2 || write_data->dst_sel.Value() == 5);
                 const u32 data_size = (header->type3.count.Value() - 2) * 4;
                 u64* address = write_data->Address<u64*>();
+                if (Pm4Trace()) {
+                    LOG_INFO(Render, "PM4T gfx WriteData addr={} size={} first={:#x}",
+                             fmt::ptr(address), data_size, write_data->data[0]);
+                }
                 if (!write_data->wr_one_addr.Value()) {
                     if (rasterizer) {
                         rasterizer->OnFence();
@@ -830,6 +852,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 // there are no other submits to yield to we can sleep the thread
                 // instead and allow other tasks to run.
                 const u64* wait_addr = wait_reg_mem->Address<u64*>();
+                if (Pm4Trace()) {
+                    LOG_INFO(Render, "PM4T gfx WaitRegMem addr={} space={} func={} ref={:#x} mask={:#x} pass={}",
+                             fmt::ptr(wait_addr), u32(wait_reg_mem->mem_space.Value()),
+                             u32(wait_reg_mem->function.Value()), wait_reg_mem->ref,
+                             wait_reg_mem->mask, wait_reg_mem->Test(regs.reg_array));
+                }
                 if (vo_port->IsVoLabel(wait_addr) &&
                     num_submits == mapped_queues[GfxQueueId].submits.size()) {
                     vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
@@ -932,10 +960,29 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
 
     auto base_addr = reinterpret_cast<VAddr>(acb.data());
     size_t acb_size = acb.size_bytes();
+    if (Pm4Trace()) {
+        LOG_INFO(Render, "PM4T asc{} task start acb={} size={} indirect={} tmp_dwords={}", vqid,
+                 fmt::ptr(acb.data()), acb.size(), is_indirect, queue.tmp_dwords);
+    }
     while (!acb.empty()) {
         ProcessCommands();
 
         auto* header = reinterpret_cast<const PM4Header*>(acb.data());
+
+        // Type-2 packets are single-dword padding. Handle them before the ring-split logic below:
+        // their type-3 count bits are meaningless, so a trailing type-2 dword at the end of a
+        // submission must not be mistaken for the first part of a packet split across submissions
+        // (that swallowed the next submission and desynchronised the ring, e.g. inFAMOUS Second
+        // Son hanging on its first compute fence after the title screen).
+        if (queue.tmp_dwords == 0 && header->type == 2) {
+            acb = NextPacket(acb, 1);
+            if constexpr (!is_indirect) {
+                *queue.read_addr += 1;
+                *queue.read_addr %= queue.ring_size_dw;
+            }
+            continue;
+        }
+
         u32 next_dw_off = header->type3.NumWords() + 1;
 
         // If we have a buffered packet, use it.
@@ -975,6 +1022,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
 
         const PM4ItOpcode opcode = header->type3.opcode;
+        if (Pm4Trace()) {
+            LOG_INFO(Render, "PM4T asc{} pkt at {} op={:#x} words={} remaining={} indirect={}", vqid,
+                     fmt::ptr(header), u32(opcode), header->type3.NumWords(), acb.size(),
+                     is_indirect);
+        }
 
         const auto* it_body = reinterpret_cast<const u32*>(header) + 1;
         switch (opcode) {
@@ -1127,6 +1179,10 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(header);
             ASSERT(write_data->dst_sel.Value() == 2 || write_data->dst_sel.Value() == 5);
             const u32 data_size = (header->type3.count.Value() - 2) * 4;
+            if (Pm4Trace()) {
+                LOG_INFO(Render, "PM4T asc{} WriteData addr={} size={} first={:#x}", vqid,
+                         write_data->Address<void*>(), data_size, write_data->data[0]);
+            }
             if (!write_data->wr_one_addr.Value()) {
                 if (rasterizer) {
                     rasterizer->OnFence();
@@ -1152,6 +1208,12 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         case PM4ItOpcode::WaitRegMem: {
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
+            if (Pm4Trace()) {
+                LOG_INFO(Render, "PM4T asc{} WaitRegMem addr={} space={} func={} ref={:#x} mask={:#x} pass={}",
+                         vqid, fmt::ptr(wait_reg_mem->Address<u64*>()),
+                         u32(wait_reg_mem->mem_space.Value()), u32(wait_reg_mem->function.Value()),
+                         wait_reg_mem->ref, wait_reg_mem->mask, wait_reg_mem->Test(regs.reg_array));
+            }
             while (!wait_reg_mem->Test(regs.reg_array)) {
                 YIELD_ASC(vqid);
             }
@@ -1159,6 +1221,12 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
         case PM4ItOpcode::ReleaseMem: {
             const auto* release_mem = reinterpret_cast<const PM4CmdReleaseMem*>(header);
+            if (Pm4Trace()) {
+                LOG_INFO(Render, "PM4T asc{} ReleaseMem addr={:#x} dst_sel={} data_sel={} int_sel={} data={:#x}",
+                         vqid, release_mem->Address<uintptr_t>(), u32(release_mem->dst_sel.Value()),
+                         u32(release_mem->data_sel.Value()), u32(release_mem->int_sel.Value()),
+                         release_mem->DataQWord());
+            }
             if (rasterizer) {
                 rasterizer->OnFence();
             }
@@ -1241,6 +1309,10 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
         std::tie(dcb, ccb) = CopyCmdBuffers(dcb, ccb);
     }
 
+    if (Pm4Trace()) {
+        LOG_INFO(Render, "PM4T SubmitGfx dcb={} size={} ccb_size={}", fmt::ptr(dcb.data()),
+                 dcb.size(), ccb.size());
+    }
     auto task = ProcessGraphics(dcb);
     {
         std::scoped_lock lock{submit_mutex, queue.m_access};
@@ -1259,6 +1331,12 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
     auto& queue = mapped_queues[gnm_vqid];
 
     const auto vqid = gnm_vqid - 1;
+    if (Pm4Trace()) {
+        LOG_INFO(Render, "PM4T SubmitAsc vqid={} acb={} size={} dw={:#x} {:#x} {:#x} {:#x} {:#x}",
+                 gnm_vqid, fmt::ptr(acb.data()), acb.size(), acb.size() > 0 ? acb[0] : 0,
+                 acb.size() > 1 ? acb[1] : 0, acb.size() > 2 ? acb[2] : 0,
+                 acb.size() > 3 ? acb[3] : 0, acb.size() > 4 ? acb[4] : 0);
+    }
     const auto& task = ProcessCompute(acb, vqid);
     {
         std::scoped_lock lock{queue.m_access};
