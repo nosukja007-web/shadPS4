@@ -252,7 +252,17 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         }
     }
     SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
-    SyncStaleImagesToArena(arena, device_addr, size);
+    // Read-only texel buffers that alias an image are handled by SynchronizeBufferFromImage.
+    // Storing every GPU-written image overlapping a large read-only texel range back to memory
+    // on each bind is costly (e.g. a tile pool read while its tiles are rendered one by one)
+    // and only raw or written views need it. SHADPS4_IMAGE_TO_BUFFER=2 includes them anyway.
+    static const bool sync_ro_texel = [] {
+        const char* env = std::getenv("SHADPS4_IMAGE_TO_BUFFER");
+        return env && env[0] == '2';
+    }();
+    if (is_written || !is_texel_buffer || sync_ro_texel) {
+        SyncStaleImagesToArena(arena, device_addr, size);
+    }
     if (is_written) {
         gpu_modified_ranges.Add(device_addr, size);
     }
