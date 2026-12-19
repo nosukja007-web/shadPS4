@@ -135,6 +135,11 @@ void BufferCache::UnmarkRegionAsGpuModified(VAddr device_addr, u64 size, bool is
 
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool async,
                              bool assume_locks) {
+    static const bool trace = std::getenv("SHADPS4_READBACK_TRACE") != nullptr;
+    if (trace) {
+        LOG_INFO(Render, "RBT addr={:#x} size={:#x} write={} async={}", device_addr, size, is_write,
+                 async);
+    }
     const auto flush_request = [this, device_addr, size, is_write, async] {
         const u32 first_block = device_addr >> block_shift;
         const u32 last_block = (device_addr + size - 1) >> block_shift;

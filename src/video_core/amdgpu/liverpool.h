@@ -110,14 +110,22 @@ public:
                 ++num_commands;
                 submit_cv.notify_one();
             }
+            WakeVoLabelWait();
             sem.acquire();
         } else {
-            std::scoped_lock lk{submit_mutex};
-            command_queue.emplace(std::move(func));
-            ++num_commands;
-            submit_cv.notify_one();
+            {
+                std::scoped_lock lk{submit_mutex};
+                command_queue.emplace(std::move(func));
+                ++num_commands;
+                submit_cv.notify_one();
+            }
+            WakeVoLabelWait();
         }
     }
+
+    /// The GPU thread may sleep on a video-out label wait in the graphics queue; wake it so it can
+    /// service newly queued commands and compute submissions instead of waiting for the next flip.
+    void WakeVoLabelWait();
 
     void ReserveCopyBufferSpace() {
         GpuQueue& gfx_queue = mapped_queues[GfxQueueId];
