@@ -153,7 +153,9 @@ void FaultManager::ProcessFaultBuffer() {
     // 1 bit per page, 32 pages per workgroup
     const u32 num_threads = sparse_num_pages / 32;
     const u32 num_workgroups = Common::DivCeil(num_threads, 64u);
+    const u32 pq_156 = scheduler.ProfBegin();
     cmdbuf.dispatch(num_workgroups, 1, 1);
+    scheduler.ProfEnd(pq_156, 3000156, 2);
 
     cmdbuf.pipelineBarrier2(vk::DependencyInfo{
         .dependencyFlags = vk::DependencyFlagBits::eByRegion,

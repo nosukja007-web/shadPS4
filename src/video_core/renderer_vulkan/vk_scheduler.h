@@ -7,6 +7,8 @@
 #include <mutex>
 #include <thread>
 #include <queue>
+#include <unordered_map>
+#include <vector>
 
 #include "common/interval_set.h"
 #include "common/unique_function.h"
@@ -447,8 +449,35 @@ public:
 
     static std::mutex submit_mutex;
 
+    /// Diagnostic GPU profiler (env SHADPS4_GPU_PROF): timestamps around recorded commands,
+    /// aggregated per label and logged once a second.
+    [[nodiscard]] bool GpuProf() const noexcept {
+        return gpu_prof;
+    }
+    u32 ProfBegin();
+    void ProfEnd(u32 query, u64 label, u8 kind);
+
 private:
     void EndSession();
+    void ProfCollect(bool wait);
+    struct ProfRec {
+        u32 query;
+        u8 kind;
+        u64 label;
+    };
+    struct ProfBatch {
+        u64 tick;
+        std::vector<ProfRec> recs;
+    };
+    bool gpu_prof = false;
+    vk::QueryPool prof_pool{};
+    u32 prof_next = 0;
+    u32 session_prof_q = 0;
+    std::vector<ProfRec> prof_recs;
+    std::vector<ProfBatch> prof_batches;
+    std::unordered_map<u64, std::pair<u64, u32>> prof_acc[4];
+    u64 prof_window_start = 0;
+    u64 prof_busy_ns = 0;
 
     void SubmitExecution(SubmitInfo& info);
 

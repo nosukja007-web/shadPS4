@@ -7,6 +7,7 @@
 #include <xxhash.h>
 
 #include "common/assert.h"
+#include "common/cpu_prof.h"
 #include "common/debug.h"
 #include "common/div_ceil.h"
 #include "common/hash.h"
@@ -235,7 +236,9 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
     const auto download =
         runtime.GetStagingPool().Request(copy_size, MemoryType::HostCached, 16, !is_sync);
 
+    const u32 pq_238 = scheduler.ProfBegin();
     tile_manager.TileImage(image, buffer_copies, download.buffer, download.offset);
+    scheduler.ProfEnd(pq_238, 5000238, 3);
 
     const auto write_data = [this, image_addr, copy_size, download, discard_buffer_cache, is_sync] {
         download.Invalidate();
@@ -930,6 +933,9 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
             image.usage.storage = 1u;
         }
         image.flags |= ImageFlagBits::GpuModified;
+        if (False(image.flags & ImageFlagBits::ArenaStale)) {
+            CpuProf::Count(24, "stale-mark storage");
+        }
         MarkArenaStale(image_id, image);
         if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
             image.info.guest_address != 0) {
@@ -969,6 +975,9 @@ void TextureCache::UnregisterMeta(VAddr address, u64 owner_uid) {
 ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
     image.flags |= ImageFlagBits::GpuModified;
+    if (False(image.flags & ImageFlagBits::ArenaStale)) {
+        CpuProf::Count(25, "stale-mark rendertarget");
+    }
     MarkArenaStale(image_id, image);
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
         std::unique_lock lk{download_images_mutex};
@@ -1012,6 +1021,9 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
 ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
     image.flags |= ImageFlagBits::GpuModified;
+    if (False(image.flags & ImageFlagBits::ArenaStale)) {
+        CpuProf::Count(26, "stale-mark depth");
+    }
     MarkArenaStale(image_id, image);
     image.usage.depth_target = 1u;
     UpdateImage(image_id);
@@ -1270,6 +1282,13 @@ void TextureCache::RefreshImage(Image& image) {
                  image.info.guest_address, image.info.guest_size, image.info.size.width,
                  image.info.size.height, image.info.size.depth, gpu_pages, cpu_pages,
                  image.info.guest_size / 4_KB, nonzero);
+    }
+    if (static const bool trace = std::getenv("SHADPS4_IMGUP_TRACE") != nullptr; trace) {
+        LOG_INFO(Render_Vulkan, "IMGUP {:#x} size={:#x} {}x{}x{} mips={} layers={} tiled={} fmt={}",
+                 image.info.guest_address, image.info.guest_size, image.info.size.width,
+                 image.info.size.height, image.info.size.depth, image.info.resources.levels,
+                 image.info.resources.layers, bool(image.info.props.is_tiled),
+                 vk::to_string(image.info.pixel_format));
     }
     const auto [in_buffer, in_offset] =
         buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);

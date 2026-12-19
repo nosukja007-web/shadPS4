@@ -6,6 +6,7 @@
 #include <set>
 #include <unordered_set>
 
+#include "common/cpu_prof.h"
 #include "common/debug.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
@@ -193,6 +194,8 @@ void Rasterizer::EliminateFastClear() {
 
 void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     RENDERER_TRACE;
+    CPU_PROF(0, "Draw");
+    CpuProf::ctx = 1;
 
     scheduler.PopPendingOperations();
 
@@ -201,8 +204,12 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
 
     const auto& regs = liverpool->regs;
-    SyncGraphicsShaderCode();
-    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
+    const GraphicsPipeline* pipeline;
+    {
+        CPU_PROF(8, "GFX SyncShader+GetPipeline");
+        SyncGraphicsShaderCode();
+        pipeline = pipeline_cache.GetGraphicsPipeline();
+    }
     if (!pipeline) {
         return;
     }
@@ -221,10 +228,14 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     const bool use_xfb = PrepareTransformFeedback(pipeline);
 
     if (needs_barrier) {
+        CPU_PROF(6, "FlushBarriers");
         runtime.FlushBarriers();
     }
 
-    pipeline->BindResources(set_writes, push_data);
+    {
+        CPU_PROF(9, "Pipeline::BindResources");
+        pipeline->BindResources(set_writes, push_data);
+    }
     UpdateDynamicState(pipeline, is_indexed);
     scheduler.BeginRendering(state);
     FlushPendingDepthClear();
@@ -239,12 +250,19 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         BeginTransformFeedback();
     }
 
+    const u32 prof_q = scheduler.ProfBegin();
     if (is_indexed) {
         cmdbuf.drawIndexed(regs.num_indices, regs.num_instances.NumInstances(), 0,
                            s32(vertex_offset), instance_offset);
     } else {
         cmdbuf.draw(regs.num_indices, regs.num_instances.NumInstances(), vertex_offset,
                     instance_offset);
+    }
+    if (scheduler.GpuProf()) {
+        const auto stages = pipeline->GetStages();
+        const auto* ps = stages[u32(Shader::SwStage::Fragment)];
+        const u64 label = ps ? ps->pgm_hash : vs_info.pgm_hash;
+        scheduler.ProfEnd(prof_q, label, 0);
     }
     if (use_xfb) {
         EndTransformFeedback();
@@ -304,10 +322,14 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     const bool use_xfb = PrepareTransformFeedback(pipeline);
 
     if (needs_barrier) {
+        CPU_PROF(6, "FlushBarriers");
         runtime.FlushBarriers();
     }
 
-    pipeline->BindResources(set_writes, push_data);
+    {
+        CPU_PROF(9, "Pipeline::BindResources");
+        pipeline->BindResources(set_writes, push_data);
+    }
     UpdateDynamicState(pipeline, is_indexed);
     scheduler.BeginRendering(state);
     FlushPendingDepthClear();
@@ -348,12 +370,18 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 
 void Rasterizer::DispatchDirect() {
     RENDERER_TRACE;
+    CPU_PROF(1, "DispatchDirect");
+    CpuProf::ctx = 2;
 
     scheduler.PopPendingOperations();
 
     const auto& cs_program = liverpool->GetCsRegs();
-    SyncShaderCode(cs_program.Address<VAddr>());
-    const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
+    const ComputePipeline* pipeline;
+    {
+        CPU_PROF(7, "CS SyncShader+GetPipeline");
+        SyncShaderCode(cs_program.Address<VAddr>());
+        pipeline = pipeline_cache.GetComputePipeline();
+    }
     if (!pipeline) {
         return;
     }
@@ -368,15 +396,21 @@ void Rasterizer::DispatchDirect() {
     }
 
     if (needs_barrier) {
+        CPU_PROF(6, "FlushBarriers");
         runtime.FlushBarriers();
     }
 
     scheduler.EndRendering();
-    pipeline->BindResources(set_writes, push_data);
+    {
+        CPU_PROF(9, "Pipeline::BindResources");
+        pipeline->BindResources(set_writes, push_data);
+    }
 
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
+    const u32 prof_q = scheduler.ProfBegin();
     cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+    scheduler.ProfEnd(prof_q, cs.pgm_hash, 1);
     DebugState.IncDispatch();
 
     // Diagnostic: with SHADPS4_WATCH_ADDR set, read back what a watched buffer write produced.
@@ -429,15 +463,21 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     bound_buffers.emplace_back(buffer, base, size, vk::AccessFlagBits2::eIndirectCommandRead);
 
     if (needs_barrier) {
+        CPU_PROF(6, "FlushBarriers");
         runtime.FlushBarriers();
     }
 
     scheduler.EndRendering();
-    pipeline->BindResources(set_writes, push_data);
+    {
+        CPU_PROF(9, "Pipeline::BindResources");
+        pipeline->BindResources(set_writes, push_data);
+    }
 
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
+    const u32 prof_q = scheduler.ProfBegin();
     cmdbuf.dispatchIndirect(buffer->Handle(), base);
+    scheduler.ProfEnd(prof_q, pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, 1);
     DebugState.IncDispatch();
 
     ResetBindings(true);
@@ -466,6 +506,7 @@ void Rasterizer::OnFence() {
 }
 
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
+    CPU_PROF(2, "BindResources");
     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
         IsComputeImageClear(pipeline)) {
         return false;
@@ -488,12 +529,19 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         }
         set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
                           stage->samplers.size());
-        BindBuffers(*stage, binding, push_data);
-        BindTextures(*stage, binding);
+        {
+            CPU_PROF(3, "BindBuffers");
+            BindBuffers(*stage, binding, push_data);
+        }
+        {
+            CPU_PROF(4, "BindTextures");
+            BindTextures(*stage, binding);
+        }
         uses_dma |= stage->uses_dma;
     }
 
     if (uses_dma) {
+        CPU_PROF(13, "SynchronizeDmaBuffers");
         buffer_cache.SynchronizeDmaBuffers();
     }
 
@@ -501,6 +549,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
 }
 
 void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
+    CPU_PROF(5, "BindVertexBuffers");
     const auto& regs = liverpool->regs;
     VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
     VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
@@ -1615,6 +1664,7 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 }
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
+    CPU_PROF(11, "Rasterizer::CopyBuffer");
     if (VideoCore::Watch::Enabled()) {
         const VAddr wd = dst_gds ? 0 : VideoCore::Watch::Hit(dst, num_bytes);
         const VAddr ws = src_gds ? 0 : VideoCore::Watch::Hit(src, num_bytes);

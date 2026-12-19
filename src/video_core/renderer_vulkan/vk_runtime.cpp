@@ -1,3 +1,4 @@
+#include "common/cpu_prof.h"
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -197,7 +198,9 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
     }
 
     const auto cmdbuf = scheduler.CommandBuffer();
+    const u32 pq_200 = scheduler.ProfBegin();
     cmdbuf.copyBuffer(src->Handle(), dst->Handle(), copies);
+    scheduler.ProfEnd(pq_200, 1000200, 2);
 
     for (const auto& copy : copies) {
         AccessBuffer(src, copy.srcOffset, copy.size, vk::PipelineStageFlagBits2::eCopy,
@@ -215,7 +218,9 @@ void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32
     }
 
     const auto cmdbuf = scheduler.CommandBuffer();
+    const u32 pq_218 = scheduler.ProfBegin();
     cmdbuf.fillBuffer(dst->Handle(), offset, size, value);
+    scheduler.ProfEnd(pq_218, 1000218, 2);
 
     AccessBuffer(dst, offset, size, vk::PipelineStageFlagBits2::eClear,
                  vk::AccessFlagBits2::eTransferWrite);
@@ -229,7 +234,9 @@ void Runtime::InlineData(VideoCore::Buffer* dst, u64 offset, u32 value) {
     }
 
     const auto cmdbuf = scheduler.CommandBuffer();
+    const u32 pq_232 = scheduler.ProfBegin();
     cmdbuf.updateBuffer(dst->Handle(), offset, sizeof(value), &value);
+    scheduler.ProfEnd(pq_232, 1000232, 2);
 
     AccessBuffer(dst, offset, sizeof(value), vk::PipelineStageFlagBits2::eCopy,
                  vk::AccessFlagBits2::eTransferWrite);
@@ -301,8 +308,10 @@ void Runtime::UploadScaledImage(VideoCore::Image* dst, const VideoCore::Buffer* 
     TransitStaging(staging.image, aspect, vk::ImageLayout::eUndefined,
                    vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eNone,
                    vk::AccessFlagBits2::eTransferWrite);
+    const u32 pq_304 = scheduler.ProfBegin();
     cmdbuf.copyBufferToImage(src->Handle(), staging.image, vk::ImageLayout::eTransferDstOptimal,
                              upload_copies);
+    scheduler.ProfEnd(pq_304, 1000304, 2);
     TransitStaging(staging.image, aspect, vk::ImageLayout::eTransferDstOptimal,
                    vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferWrite,
                    vk::AccessFlagBits2::eTransferRead);
@@ -310,8 +319,10 @@ void Runtime::UploadScaledImage(VideoCore::Image* dst, const VideoCore::Buffer* 
     const auto blits = MakeScaleBlits(aspect, dst->info.resources.levels, 0, 0,
                                       dst->info.resources.layers, dst->info.size.width,
                                       dst->info.size.height, dst->HostWidth(), dst->HostHeight());
+    const u32 pq_313 = scheduler.ProfBegin();
     cmdbuf.blitImage(staging.image, vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
                      vk::ImageLayout::eTransferDstOptimal, blits, ScaleFilter(dst));
+    scheduler.ProfEnd(pq_313, 1000313, 2);
 
     for (const auto& copy : upload_copies) {
         const auto copy_size = BufferImageCopySize(copy, dst->info.pixel_format);
@@ -344,13 +355,17 @@ void Runtime::DownloadScaledImage(VideoCore::Image* src, const VideoCore::Buffer
     const auto blits = MakeScaleBlits(
         aspect, src->info.resources.levels, 0, 0, src->info.resources.layers, src->HostWidth(),
         src->HostHeight(), src->info.size.width, src->info.size.height);
+    const u32 pq_347 = scheduler.ProfBegin();
     cmdbuf.blitImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, staging.image,
                      vk::ImageLayout::eTransferDstOptimal, blits, ScaleFilter(src));
+    scheduler.ProfEnd(pq_347, 1000347, 2);
     TransitStaging(staging.image, aspect, vk::ImageLayout::eTransferDstOptimal,
                    vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferWrite,
                    vk::AccessFlagBits2::eTransferRead);
+    const u32 pq_352 = scheduler.ProfBegin();
     cmdbuf.copyImageToBuffer(staging.image, vk::ImageLayout::eTransferSrcOptimal, dst->Handle(),
                              download_copies);
+    scheduler.ProfEnd(pq_352, 1000352, 2);
 
     for (const auto& copy : download_copies) {
         const auto copy_size = BufferImageCopySize(copy, src->info.pixel_format);
@@ -387,11 +402,14 @@ void Runtime::BlitScaledImage(VideoCore::Image* src, VideoCore::Image* dst) {
     const u32 dst_height = std::min(src->info.size.height * dst->scale, dst->HostHeight());
     const auto blits = MakeScaleBlits(aspect, num_mips, 0, 0, num_layers, src->HostWidth(),
                                       src->HostHeight(), dst_width, dst_height);
+    const u32 pq_390 = scheduler.ProfBegin();
     scheduler.CommandBuffer().blitImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal,
                                         dst->GetImage(), vk::ImageLayout::eTransferDstOptimal,
                                         blits, ScaleFilter(dst));
+    scheduler.ProfEnd(pq_390, 1000390, 2);
 
     if (True(src->flags & VideoCore::ImageFlagBits::GpuModified)) {
+        CpuProf::Count(27, "stale-mark copy/blit");
         dst->flags |= VideoCore::ImageFlagBits::GpuModified | VideoCore::ImageFlagBits::ArenaStale;
     }
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
@@ -419,8 +437,10 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
     }
 
     const auto cmdbuf = scheduler.CommandBuffer();
+    const u32 pq_422 = scheduler.ProfBegin();
     cmdbuf.copyBufferToImage(src->Handle(), dst->GetImage(), vk::ImageLayout::eTransferDstOptimal,
                              upload_copies);
+    scheduler.ProfEnd(pq_422, 1000422, 2);
 
     for (const auto& copy : upload_copies) {
         const auto copy_size = BufferImageCopySize(copy, dst->info.pixel_format);
@@ -453,8 +473,10 @@ void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
     }
 
     auto cmdbuf = scheduler.CommandBuffer();
+    const u32 pq_456 = scheduler.ProfBegin();
     cmdbuf.copyImageToBuffer(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->Handle(),
                              download_copies);
+    scheduler.ProfEnd(pq_456, 1000456, 2);
 
     for (const auto& copy : download_copies) {
         const auto copy_size = BufferImageCopySize(copy, src->info.pixel_format);
@@ -558,10 +580,13 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
     }
 
     auto cmdbuf = scheduler.CommandBuffer();
+    const u32 pq_561 = scheduler.ProfBegin();
     cmdbuf.copyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
                      vk::ImageLayout::eTransferDstOptimal, regions);
+    scheduler.ProfEnd(pq_561, 1000561, 2);
 
     if (True(src->flags & VideoCore::ImageFlagBits::GpuModified)) {
+        CpuProf::Count(27, "stale-mark copy/blit");
         dst->flags |= VideoCore::ImageFlagBits::GpuModified | VideoCore::ImageFlagBits::ArenaStale;
     }
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
@@ -615,8 +640,10 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
     }
 
     auto cmdbuf = scheduler.CommandBuffer();
+    const u32 pq_618 = scheduler.ProfBegin();
     cmdbuf.copyImageToBuffer(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal,
                              buffer->Handle(), buffer_copies);
+    scheduler.ProfEnd(pq_618, 1000618, 2);
 
     const vk::MemoryBarrier2 post_copy_barrier = {
         .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
@@ -633,10 +660,13 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
     for (auto& copy : buffer_copies) {
         copy.imageSubresource.aspectMask = dst->aspect_mask & ~vk::ImageAspectFlagBits::eStencil;
     }
+    const u32 pq_636 = scheduler.ProfBegin();
     cmdbuf.copyBufferToImage(buffer->Handle(), dst->GetImage(),
                              vk::ImageLayout::eTransferDstOptimal, buffer_copies);
+    scheduler.ProfEnd(pq_636, 1000636, 2);
 
     if (True(src->flags & VideoCore::ImageFlagBits::GpuModified)) {
+        CpuProf::Count(27, "stale-mark copy/blit");
         dst->flags |= VideoCore::ImageFlagBits::GpuModified | VideoCore::ImageFlagBits::ArenaStale;
     }
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
@@ -692,10 +722,13 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
     }
 
     const auto cmdbuf = scheduler.CommandBuffer();
+    const u32 pq_695 = scheduler.ProfBegin();
     cmdbuf.copyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
                      vk::ImageLayout::eTransferDstOptimal, image_copy);
+    scheduler.ProfEnd(pq_695, 1000695, 2);
 
     if (True(src->flags & VideoCore::ImageFlagBits::GpuModified)) {
+        CpuProf::Count(27, "stale-mark copy/blit");
         dst->flags |= VideoCore::ImageFlagBits::GpuModified | VideoCore::ImageFlagBits::ArenaStale;
     }
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
@@ -789,9 +822,12 @@ void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
     };
 
     const auto cmdbuf = scheduler.CommandBuffer();
+    const u32 pq_792 = scheduler.ProfBegin();
     cmdbuf.copyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
                      vk::ImageLayout::eTransferDstOptimal, region);
+    scheduler.ProfEnd(pq_792, 1000792, 2);
 
+    CpuProf::Count(27, "stale-mark copy/blit");
     dst->flags |= VideoCore::ImageFlagBits::GpuModified | VideoCore::ImageFlagBits::ArenaStale;
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
@@ -848,8 +884,10 @@ void Runtime::CopyStencilToColor(VideoCore::Image* src, VideoCore::Image* dst) {
     }
 
     auto cmdbuf = scheduler.CommandBuffer();
+    const u32 pq_851 = scheduler.ProfBegin();
     cmdbuf.copyImageToBuffer(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal,
                              copy_ref.buffer->Handle(), buffer_copies);
+    scheduler.ProfEnd(pq_851, 1000851, 2);
 
     const vk::MemoryBarrier2 post_copy_barrier = {
         .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
@@ -865,12 +903,15 @@ void Runtime::CopyStencilToColor(VideoCore::Image* src, VideoCore::Image* dst) {
     for (auto& copy : buffer_copies) {
         copy.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eColor;
     }
+    const u32 pq_868 = scheduler.ProfBegin();
     cmdbuf.copyBufferToImage(copy_ref.buffer->Handle(), dst->GetImage(),
                              vk::ImageLayout::eTransferDstOptimal, buffer_copies);
+    scheduler.ProfEnd(pq_868, 1000868, 2);
 
     AccessBuffer(copy_ref.buffer, copy_ref.offset, copy_size, vk::PipelineStageFlagBits2::eCopy,
                  vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite);
 
+    CpuProf::Count(27, "stale-mark copy/blit");
     dst->flags |= VideoCore::ImageFlagBits::GpuModified | VideoCore::ImageFlagBits::ArenaStale;
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
@@ -916,8 +957,10 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
             .dstOffset = {0, 0, 0},
             .extent = {src->HostWidth(), src->HostHeight(), 1},
         };
+        const u32 pq_919 = scheduler.ProfBegin();
         cmdbuf.copyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
                          vk::ImageLayout::eTransferDstOptimal, region);
+        scheduler.ProfEnd(pq_919, 1000919, 2);
     } else {
         const vk::ImageResolve region = {
             .srcSubresource{
@@ -936,10 +979,13 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
             .dstOffset = {0, 0, 0},
             .extent = {src->HostWidth(), src->HostHeight(), 1},
         };
+        const u32 pq_939 = scheduler.ProfBegin();
         cmdbuf.resolveImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
                             vk::ImageLayout::eTransferDstOptimal, region);
+        scheduler.ProfEnd(pq_939, 1000939, 2);
     }
 
+    CpuProf::Count(27, "stale-mark copy/blit");
     dst->flags |= VideoCore::ImageFlagBits::GpuModified | VideoCore::ImageFlagBits::ArenaStale;
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
@@ -955,8 +1001,10 @@ void Runtime::ResolveScaledImage(VideoCore::Image* src, VideoCore::Image* dst, u
         const auto blits =
             MakeScaleBlits(aspect, 1, src_layer, dst_layer, num_layers, src->HostWidth(),
                            src->HostHeight(), dst_width, dst_height);
+        const u32 pq_958 = scheduler.ProfBegin();
         cmdbuf.blitImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
                          vk::ImageLayout::eTransferDstOptimal, blits, ScaleFilter(dst));
+        scheduler.ProfEnd(pq_958, 1000958, 2);
         return;
     }
 
@@ -984,15 +1032,19 @@ void Runtime::ResolveScaledImage(VideoCore::Image* src, VideoCore::Image* dst, u
         .dstOffset = {0, 0, 0},
         .extent = {width, height, 1},
     };
+    const u32 pq_987 = scheduler.ProfBegin();
     cmdbuf.resolveImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, staging.image,
                         vk::ImageLayout::eTransferDstOptimal, region);
+    scheduler.ProfEnd(pq_987, 1000987, 2);
     TransitStaging(staging.image, aspect, vk::ImageLayout::eTransferDstOptimal,
                    vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferWrite,
                    vk::AccessFlagBits2::eTransferRead);
     const auto blits = MakeScaleBlits(aspect, 1, dst_layer, dst_layer, num_layers, width, height,
                                       width * dst->scale, height * dst->scale);
+    const u32 pq_994 = scheduler.ProfBegin();
     cmdbuf.blitImage(staging.image, vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
                      vk::ImageLayout::eTransferDstOptimal, blits, ScaleFilter(dst));
+    scheduler.ProfEnd(pq_994, 1000994, 2);
     scheduler.DeferOperation([staging = std::move(staging)] {});
 }
 
@@ -1015,9 +1067,12 @@ void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRang
         .layerCount = range.extent.layers,
     };
     const auto cmdbuf = scheduler.CommandBuffer();
+    const u32 pq_1018 = scheduler.ProfBegin();
     cmdbuf.clearColorImage(dst->GetImage(), vk::ImageLayout::eTransferDstOptimal, clear_value.color,
                            vk_range);
+    scheduler.ProfEnd(pq_1018, 1001018, 2);
 
+    CpuProf::Count(27, "stale-mark copy/blit");
     dst->flags |= VideoCore::ImageFlagBits::GpuModified | VideoCore::ImageFlagBits::ArenaStale;
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }

@@ -1,8 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include "common/assert.h"
 #include "common/debug.h"
+#include "common/logging/log.h"
 #include "common/thread.h"
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -12,11 +16,113 @@ namespace Vulkan {
 
 std::mutex Scheduler::submit_mutex;
 
+static constexpr u32 ProfPoolSize = 1u << 16;
+
+u32 Scheduler::ProfBegin() {
+    if (!gpu_prof) {
+        return 0;
+    }
+    const u32 q = prof_next;
+    prof_next = (prof_next + 2) % ProfPoolSize;
+    CommandBuffer().writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, prof_pool, q);
+    return q;
+}
+
+void Scheduler::ProfEnd(u32 query, u64 label, u8 kind) {
+    if (!gpu_prof) {
+        return;
+    }
+    CommandBuffer().writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, prof_pool, query + 1);
+    prof_recs.push_back({query, kind, label});
+}
+
+void Scheduler::ProfCollect(bool wait) {
+    const auto device = instance.GetDevice();
+    const double period = instance.GetPhysicalDevice().getProperties().limits.timestampPeriod;
+    work_semaphore.Refresh();
+    std::size_t done = 0;
+    for (auto& batch : prof_batches) {
+        if (!wait && !work_semaphore.IsFree(batch.tick)) {
+            break;
+        }
+        for (const auto& r : batch.recs) {
+            std::array<u64, 2> ts{};
+            const auto res = device.getQueryPoolResults(
+                prof_pool, r.query, 2, sizeof(ts), ts.data(), sizeof(u64),
+                vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
+            device.resetQueryPool(prof_pool, r.query, 2);
+            if (res != vk::Result::eSuccess || ts[1] < ts[0]) {
+                continue;
+            }
+            const u64 ns = static_cast<u64>((ts[1] - ts[0]) * period);
+            auto& e = prof_acc[r.kind & 3][r.label];
+            e.first += ns;
+            e.second++;
+            prof_busy_ns += ns;
+        }
+        ++done;
+    }
+    prof_batches.erase(prof_batches.begin(), prof_batches.begin() + done);
+
+    const u64 now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    if (prof_window_start == 0) {
+        prof_window_start = now;
+    }
+    if (now - prof_window_start < 1000) {
+        return;
+    }
+    static constexpr const char* kinds[4] = {"draw", "dispatch", "copy", "other"};
+    LOG_INFO(Render_Vulkan, "GPUPROF window={}ms cmd_ns_total={:.2f}ms", now - prof_window_start,
+             prof_busy_ns / 1e6);
+    struct Row {
+        u64 ns;
+        u32 cnt;
+        u8 kind;
+        u64 label;
+    };
+    std::vector<Row> rows;
+    for (u8 k = 0; k < 4; ++k) {
+        u64 kind_ns = 0;
+        u32 kind_cnt = 0;
+        for (const auto& [label, v] : prof_acc[k]) {
+            rows.push_back({v.first, v.second, k, label});
+            kind_ns += v.first;
+            kind_cnt += v.second;
+        }
+        if (kind_cnt) {
+            LOG_INFO(Render_Vulkan, "GPUPROF  {} total={:.2f}ms n={}", kinds[k], kind_ns / 1e6,
+                     kind_cnt);
+        }
+        prof_acc[k].clear();
+    }
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.ns > b.ns; });
+    for (std::size_t i = 0; i < std::min<std::size_t>(rows.size(), 12); ++i) {
+        LOG_INFO(Render_Vulkan, "GPUPROF   {:8.2f}ms n={:5} {} {:#018x}", rows[i].ns / 1e6,
+                 rows[i].cnt, kinds[rows[i].kind], rows[i].label);
+    }
+    prof_busy_ns = 0;
+    prof_window_start = now;
+}
+
 Scheduler::Scheduler(const Instance& instance)
     : instance{instance}, work_semaphore{instance}, command_pool{instance, &work_semaphore} {
 #if TRACY_GPU_ENABLED
     profiler_scope = reinterpret_cast<tracy::VkCtxScope*>(std::malloc(sizeof(tracy::VkCtxScope)));
 #endif
+    if (std::getenv("SHADPS4_GPU_PROF")) {
+        const vk::QueryPoolCreateInfo qci = {
+            .queryType = vk::QueryType::eTimestamp,
+            .queryCount = ProfPoolSize,
+        };
+        auto [res, pool] = instance.GetDevice().createQueryPool(qci);
+        if (res == vk::Result::eSuccess) {
+            prof_pool = pool;
+            instance.GetDevice().resetQueryPool(prof_pool, 0, ProfPoolSize);
+            gpu_prof = true;
+        }
+    }
     BeginSession();
     priority_pending_ops_thread =
         std::jthread(std::bind_front(&Scheduler::PriorityPendingOpsThread, this));
@@ -150,6 +256,9 @@ void Scheduler::BeginSession() {
     };
     session.primary = command_pool.Commit();
     Check(session.primary.begin(begin_info));
+    if (gpu_prof) {
+        session_prof_q = ProfBegin();
+    }
 
     // Invalidate dynamic state so it gets applied to the new command buffer.
     dynamic_state.Invalidate();
@@ -179,6 +288,9 @@ void Scheduler::EndSession() {
     }
 
     EndRendering();
+    if (gpu_prof) {
+        ProfEnd(session_prof_q, 0, 3);
+    }
     Check(session.primary.end());
 }
 
@@ -244,6 +356,14 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
 
     work_semaphore.Refresh();
+    if (gpu_prof) {
+        if (!prof_recs.empty()) {
+            prof_batches.push_back({signal_value, std::move(prof_recs)});
+            prof_recs.clear();
+        }
+        // Keep the ring from wrapping onto unread queries.
+        ProfCollect(prof_batches.size() > 64);
+    }
     BeginSession();
 
     // Apply pending operations

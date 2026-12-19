@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <magic_enum/magic_enum.hpp>
 #include <xxhash.h>
 
 #include "common/alignment.h"
+#include "common/cpu_prof.h"
 #include "core/debug_state.h"
 #include "core/memory.h"
 #include "video_core/amdgpu/liverpool.h"
@@ -214,7 +216,15 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     if (async) {
         scheduler.DeferOperation(std::move(write_data));
     } else {
+        static const bool trace = std::getenv("SHADPS4_READBACK_TRACE") != nullptr;
+        const auto t0 = std::chrono::steady_clock::now();
         scheduler.Finish();
+        if (trace) {
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
+            LOG_INFO(Render, "RBT finish {:.3f} ms bytes={:#x}", ms, total_size_bytes);
+        }
         write_data();
     }
 }
@@ -260,8 +270,11 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         const char* env = std::getenv("SHADPS4_IMAGE_TO_BUFFER");
         return env && env[0] == '2';
     }();
-    if (is_written || !is_texel_buffer || sync_ro_texel) {
-        SyncStaleImagesToArena(arena, device_addr, size);
+    if ((is_written || !is_texel_buffer || sync_ro_texel) &&
+        SyncStaleImagesToArena(arena, device_addr, size)) {
+        CpuProf::Count(CpuProf::ctx == 1 ? 28 : 29, CpuProf::ctx == 1 ? "stale-sync in draw" : "stale-sync in dispatch/other");
+        CpuProf::Count(is_written ? 20 : (is_texel_buffer ? 21 : 22),
+                       is_written ? "stale-sync bind RW" : (is_texel_buffer ? "stale-sync bind RO texel" : "stale-sync bind RO raw"));
     }
     if (is_written) {
         gpu_modified_ranges.Add(device_addr, size);
@@ -335,8 +348,11 @@ bool BufferCache::SyncStaleImagesToArena(const Buffer* arena, VAddr device_addr,
                      image_addr, image_size, image.info.size.width, image.info.size.height,
                      vk::to_string(image.info.pixel_format), static_cast<bool>(image.info.props.is_tiled), device_addr, size);
         }
+        const u32 pq_337 = scheduler.ProfBegin();
         texture_cache.GetTileManager().TileImage(image, copies, arena, arena->Offset(image_addr));
+        scheduler.ProfEnd(pq_337, 4000337, 3);
         synced = true;
+        CpuProf::Count(23, "stale-sync images");
     }
     return synced;
 }
@@ -642,7 +658,9 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
         return false;
     }
     auto& tile_manager = texture_cache.GetTileManager();
+    const u32 pq_644 = scheduler.ProfBegin();
     tile_manager.TileImage(image, buffer_copies, arena, arena_offset);
+    scheduler.ProfEnd(pq_644, 4000644, 3);
     return true;
 }
 

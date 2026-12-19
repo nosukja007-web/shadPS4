@@ -5,6 +5,7 @@
 #include <boost/preprocessor/stringize.hpp>
 
 #include "common/assert.h"
+#include "common/cpu_prof.h"
 #include "common/debug.h"
 #include "common/polyfill_thread.h"
 #include "common/scope_exit.h"
@@ -25,6 +26,14 @@ namespace AmdGpu {
 // Diagnostics: SHADPS4_PM4_TRACE=1 logs submits, fences, data writes and memory waits.
 static bool Pm4Trace() {
     static const bool on = std::getenv("SHADPS4_PM4_TRACE") != nullptr;
+    return on;
+}
+// SHADPS4_PM4_TRACE=2 also logs every compute packet and DmaData (heavy).
+static bool Pm4TraceVerbose() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADPS4_PM4_TRACE");
+        return env && env[0] == '2';
+    }();
     return on;
 }
 static double Pm4Ms() {
@@ -173,7 +182,7 @@ void Liverpool::Process(std::stop_token stoken) {
 
             if (task.done()) {
                 task.destroy();
-                if (Pm4Trace()) {
+                if (Pm4TraceVerbose()) {
                     LOG_INFO(Render, "PM4T {:.2f} queue {} task done, num_submits={}", Pm4Ms(), curr_qid,
                              num_submits.load());
                 }
@@ -197,6 +206,7 @@ void Liverpool::Process(std::stop_token stoken) {
         }
 
         Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
+        CpuProf::Report();
     }
 }
 
@@ -719,7 +729,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
             }
             case PM4ItOpcode::EventWriteEos: {
                 const auto* event_eos = reinterpret_cast<const PM4CmdEventWriteEos*>(header);
-                if (Pm4Trace()) {
+                if (Pm4TraceVerbose()) {
                     LOG_INFO(Render, "PM4T {:.2f} gfx EOS cmd={}", Pm4Ms(), u32(event_eos->command.Value()));
                 }
                 if (rasterizer) {
@@ -759,7 +769,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
             }
             case PM4ItOpcode::DmaData: {
                 const auto* dma_data = reinterpret_cast<const PM4DmaData*>(header);
-                if (Pm4Trace()) {
+                if (Pm4TraceVerbose()) {
                     LOG_INFO(Render, "PM4T {:.2f} gfx DmaData src_sel={} dst_sel={} src={:#x} dst={:#x} size={:#x}",
                              Pm4Ms(), u32(dma_data->src_sel), u32(dma_data->dst_sel),
                              dma_data->SrcAddress<VAddr>(), dma_data->DstAddress<VAddr>(),
@@ -863,7 +873,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 // there are no other submits to yield to we can sleep the thread
                 // instead and allow other tasks to run.
                 const u64* wait_addr = wait_reg_mem->Address<u64*>();
-                if (Pm4Trace()) {
+                if (Pm4TraceVerbose()) {
                     LOG_INFO(Render, "PM4T {:.2f} gfx WaitRegMem addr={} space={} func={} ref={:#x} mask={:#x} pass={}", Pm4Ms(),
                              fmt::ptr(wait_addr), u32(wait_reg_mem->mem_space.Value()),
                              u32(wait_reg_mem->function.Value()), wait_reg_mem->ref,
@@ -1051,7 +1061,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
 
         const PM4ItOpcode opcode = header->type3.opcode;
-        if (Pm4Trace()) {
+        if (Pm4TraceVerbose()) {
             LOG_INFO(Render, "PM4T {:.2f} asc{} pkt at {} op={:#x} words={} remaining={} indirect={}", Pm4Ms(), vqid,
                      fmt::ptr(header), u32(opcode), header->type3.NumWords(), acb.size(),
                      is_indirect);
@@ -1080,7 +1090,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
         case PM4ItOpcode::DmaData: {
             const auto* dma_data = reinterpret_cast<const PM4DmaData*>(header);
-            if (Pm4Trace()) {
+            if (Pm4TraceVerbose()) {
                 LOG_INFO(Render, "PM4T {:.2f} asc{} DmaData src_sel={} dst_sel={} src={:#x} dst={:#x} size={:#x}",
                          Pm4Ms(), vqid, u32(dma_data->src_sel), u32(dma_data->dst_sel),
                          dma_data->SrcAddress<VAddr>(), dma_data->DstAddress<VAddr>(),
@@ -1243,7 +1253,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         case PM4ItOpcode::WaitRegMem: {
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
-            if (Pm4Trace()) {
+            if (Pm4TraceVerbose()) {
                 LOG_INFO(Render, "PM4T {:.2f} asc{} WaitRegMem addr={} space={} func={} ref={:#x} mask={:#x} pass={}", Pm4Ms(),
                          vqid, fmt::ptr(wait_reg_mem->Address<u64*>()),
                          u32(wait_reg_mem->mem_space.Value()), u32(wait_reg_mem->function.Value()),
