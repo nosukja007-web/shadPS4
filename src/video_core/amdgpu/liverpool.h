@@ -205,12 +205,9 @@ private:
     void ProcessCommands();
     void ProcessCeQueue();
     void Process(std::stop_token stoken);
-    /// Writes a fence label and/or raises its interrupt, now or (deferred) once the GPU work
-    /// and readbacks before it are done.
-    void SignalFenceWrite(bool deferred, void* address, u64 data, u32 num_bytes,
+    /// Writes a fence label and/or raises its interrupt.
+    void SignalFenceWrite(void* address, u64 data, u32 num_bytes,
                           std::optional<Platform::InterruptId> irq, bool tracked = false);
-    /// WRITE_DATA to memory, deferred like a fence when needed.
-    void SignalWriteData(bool deferred, void* address, const u32* data, u32 num_bytes);
     void HandleGetLodStats(const PM4CmdGetLodStats* get_lod);
 
     struct GpuQueue {

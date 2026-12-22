@@ -141,39 +141,20 @@ void Liverpool::ProcessCommands() {
     }
 }
 
-void Liverpool::SignalFenceWrite(bool deferred, void* address, u64 data, u32 num_bytes,
+void Liverpool::SignalFenceWrite(void* address, u64 data, u32 num_bytes,
                                  std::optional<Platform::InterruptId> irq, bool tracked) {
-    const auto signal = [address, data, num_bytes, irq, tracked] {
-        if (num_bytes != 0) {
-            if (tracked) {
-                // A plain store goes through page tracking, so caches that hold this memory
-                // (e.g. a shader reading the label) see the new value.
-                std::memcpy(address, &data, num_bytes);
-            } else {
-                ASSERT(Core::Memory::Instance()->TryWriteBacking(address, &data, num_bytes));
-            }
+    if (num_bytes != 0) {
+        if (tracked) {
+            // A plain store goes through page tracking, so caches that hold this memory
+            // (e.g. a shader reading the label) see the new value.
+            std::memcpy(address, &data, num_bytes);
+        } else {
+            ASSERT(Core::Memory::Instance()->TryWriteBacking(address, &data, num_bytes));
         }
-        if (irq) {
-            Platform::IrqC::Instance()->Signal(*irq);
-        }
-    };
-    if (deferred) {
-        rasterizer->SignalFence(signal);
-    } else {
-        signal();
     }
-}
-
-void Liverpool::SignalWriteData(bool deferred, void* address, const u32* data, u32 num_bytes) {
-    if (!deferred) {
-        std::memcpy(address, data, num_bytes);
-        return;
+    if (irq) {
+        Platform::IrqC::Instance()->Signal(*irq);
     }
-    // The packet memory may be reused by the game before the deferred write runs.
-    std::vector<u32> copy(data, data + num_bytes / sizeof(u32));
-    rasterizer->SignalFence([address, copy = std::move(copy), num_bytes] {
-        std::memcpy(address, copy.data(), num_bytes);
-    });
 }
 
 void Liverpool::Process(std::stop_token stoken) {
@@ -767,9 +748,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 if (Pm4TraceVerbose()) {
                     LOG_INFO(Render, "PM4T {:.2f} gfx EOS cmd={}", Pm4Ms(), u32(event_eos->command.Value()));
                 }
-                const bool defer_eos = rasterizer && rasterizer->OnFence();
-                event_eos->SignalFence([this, defer_eos](void* address, u64 data, u32 num_bytes) {
-                    SignalFenceWrite(defer_eos, address, data, num_bytes, std::nullopt);
+                if (rasterizer) {
+                    rasterizer->OnFence();
+                }
+                event_eos->SignalFence([this](void* address, u64 data, u32 num_bytes) {
+                    SignalFenceWrite(address, data, num_bytes, std::nullopt);
                 });
                 if (event_eos->command == PM4CmdEventWriteEos::Command::GdsStore) {
                     ASSERT(event_eos->size == 1);
@@ -788,9 +771,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                              fmt::ptr(event_eop->Address<u32>()), u32(event_eop->data_sel.Value()),
                              u32(event_eop->int_sel.Value()), event_eop->DataQWord());
                 }
-                const bool defer_eop = rasterizer && rasterizer->OnFence();
-                // Collect the write and the interrupt first so they can be done together, in
-                // order, after the GPU work (see Rasterizer::SignalFence).
+                if (rasterizer) {
+                    rasterizer->OnFence();
+                }
                 void* eop_address = nullptr;
                 u64 eop_data = 0;
                 u32 eop_bytes = 0;
@@ -802,7 +785,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                         eop_bytes = num_bytes;
                     },
                     [&] { eop_irq = true; });
-                SignalFenceWrite(defer_eop, eop_address, eop_data, eop_bytes,
+                SignalFenceWrite(eop_address, eop_data, eop_bytes,
                                  eop_irq ? std::optional{Platform::InterruptId::GfxEop}
                                          : std::nullopt);
                 break;
@@ -866,7 +849,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     if (rasterizer) {
                         rasterizer->OnWriteData();
                     }
-                    SignalWriteData(false, address, write_data->data, data_size);
+                    std::memcpy(address, write_data->data, data_size);
                 } else {
                     UNREACHABLE();
                 }
@@ -1276,8 +1259,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 if (rasterizer) {
                     rasterizer->OnWriteData();
                 }
-                SignalWriteData(false, write_data->Address<void*>(), write_data->data,
-                                data_size);
+                std::memcpy(write_data->Address<void*>(), write_data->data, data_size);
             } else {
                 UNREACHABLE();
             }
@@ -1317,7 +1299,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                          u32(release_mem->data_sel.Value()), u32(release_mem->int_sel.Value()),
                          release_mem->DataQWord());
             }
-            const bool defer_release = rasterizer && rasterizer->OnFence();
+            if (rasterizer) {
+                rasterizer->OnFence();
+            }
             void* release_address = nullptr;
             u64 release_data = 0;
             u32 release_bytes = 0;
@@ -1332,7 +1316,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 [this](VAddr dst, u16 gds_index, u16 num_dwords) {
                     rasterizer->CopyBuffer(dst, gds_index, num_dwords * sizeof(u32), false, true);
                 });
-            SignalFenceWrite(defer_release, release_address, release_data, release_bytes,
+            SignalFenceWrite(release_address, release_data, release_bytes,
                              release_irq ? std::optional{static_cast<Platform::InterruptId>(
                                                queue.pipe_id)}
                                          : std::nullopt,

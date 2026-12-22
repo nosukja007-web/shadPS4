@@ -16,6 +16,7 @@
 #include "video_core/buffer_cache/fault_manager.h"
 #include "video_core/buffer_cache/range_set.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
+#include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/texture_cache/image.h"
 
 namespace AmdGpu {
@@ -104,15 +105,10 @@ public:
     void ReadMemory(VAddr device_addr, u64 size, bool is_write = false, bool async = false,
                     bool assume_locks = false);
 
-    /// Downloads, ahead of time, GPU-written memory that the CPU has been reading after fences.
-    /// Called at every GPU fence. The data reaches guest memory from the priority pending-ops
-    /// thread once the GPU is done, so the fence signal must be deferred behind it.
-    /// Returns true if any download was queued.
+    /// Starts copying, at a GPU fence, the GPU-written memory that the CPU has been reading
+    /// after fences, and applies earlier copies that have finished. Command processor thread.
+    /// Returns true if a copy was queued.
     bool PrefetchHotReadbacks();
-
-    /// Unprotects prefetched readback windows whose data has reached guest memory, except
-    /// the parts the GPU has written again since. Command processor thread only.
-    void DrainPrefetchedReadbacks();
 
     /// Flushes GPU modified ranges of the uncovered part of the edge pages of an image.
     void ReadEdgeImagePages(const Image& image);
@@ -161,9 +157,9 @@ private:
 
     static bool FenceReadbackEnabled();
 
-
-    /// Waits until every queued prefetch has written its data to guest memory.
-    void WaitPrefetchedReadbacks();
+    /// Writes finished prefetch copies to guest memory and unprotects them, except the parts
+    /// the GPU wrote again since. With wait_all, waits for every pending copy first.
+    void ResolvePrefetchedReadbacks(bool wait_all);
 
     bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
                            bool is_texel_buffer);
@@ -192,11 +188,19 @@ private:
     RangeSet hot_readback_ranges;
     bool has_hot_readbacks{};
     u64 hot_readback_fences{};
-    /// Prefetches queued but not yet written to guest memory.
-    std::atomic<u32> prefetch_inflight{};
-    /// Prefetched windows already in guest memory, waiting to be unprotected.
-    std::mutex prefetched_mutex;
-    std::vector<std::pair<VAddr, u64>> prefetched_done;
+    struct PrefetchIsland {
+        const Buffer* arena;
+        VAddr addr;
+        u64 size;
+        u64 dst_offset;
+    };
+    struct PendingPrefetch {
+        u64 tick{};
+        Vulkan::StagingBufferRef download{};
+        std::vector<PrefetchIsland> islands;
+    };
+    /// Prefetch copies not yet written to guest memory, oldest first.
+    std::deque<PendingPrefetch> pending_prefetches;
 
     std::unique_ptr<FaultManager> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;

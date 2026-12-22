@@ -505,29 +505,11 @@ void Rasterizer::OnWriteData() {
     texture_cache.ProcessDownloadImages();
 }
 
-bool Rasterizer::OnFence() {
+void Rasterizer::OnFence() {
     texture_cache.ProcessDownloadImages();
-    const bool prefetched = buffer_cache.PrefetchHotReadbacks();
-    // A fence written before an earlier deferred one would let the game see them out of order.
-    return prefetched || deferred_fences.load(std::memory_order_acquire) > 0;
-}
-
-void Rasterizer::SignalFence(Common::UniqueFunction<void>&& signal) {
-    deferred_fences.fetch_add(1, std::memory_order_acq_rel);
-    // Same FIFO thread as the readback write-backs queued before it, so the fence comes after
-    // the data it guards is in guest memory. The signal itself runs on the command processor
-    // thread, like an immediate fence: a label store may fault into the page tracker, which
-    // must not happen on the pending-ops thread (it would wait on the command processor while
-    // the command processor waits on it). There the prefetched pages are unprotected first,
-    // so the CPU reads them after the fence without faulting.
-    scheduler.DeferPriorityOperation([this, signal = std::move(signal)]() mutable {
-        liverpool->SendCommand([this, signal = std::move(signal)]() mutable {
-            buffer_cache.DrainPrefetchedReadbacks();
-            signal();
-            deferred_fences.fetch_sub(1, std::memory_order_acq_rel);
-        });
-    });
-    scheduler.Flush();
+    // Fence values are still written right away: delaying them until the GPU caught up made
+    // the game wait on the GPU at every fence and cost more than the readbacks it saved.
+    buffer_cache.PrefetchHotReadbacks();
 }
 
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
