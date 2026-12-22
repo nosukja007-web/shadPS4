@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <type_traits>
 #include <utility>
 
 namespace Common {
@@ -22,7 +23,8 @@ class UniqueFunction {
     template <typename Functor>
     class Callable final : public CallableBase {
     public:
-        Callable(Functor&& functor_) : functor{std::move(functor_)} {}
+        template <typename F>
+        explicit Callable(F&& functor_) : functor{std::forward<F>(functor_)} {}
         ~Callable() override = default;
 
         ResultType operator()(Args&&... args) override {
@@ -36,9 +38,12 @@ class UniqueFunction {
 public:
     UniqueFunction() = default;
 
+    // Stores a copy of the functor (or takes it over when it is an rvalue). Passing an lvalue
+    // used to instantiate Callable<const F&>, which kept a dangling reference to it.
     template <typename Functor>
     UniqueFunction(Functor&& functor)
-        : callable{std::make_unique<Callable<Functor>>(std::move(functor))} {}
+        : callable{std::make_unique<Callable<std::decay_t<Functor>>>(
+              std::forward<Functor>(functor))} {}
 
     UniqueFunction& operator=(UniqueFunction&& rhs) noexcept = default;
     UniqueFunction(UniqueFunction&& rhs) noexcept = default;
