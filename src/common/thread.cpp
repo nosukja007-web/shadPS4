@@ -4,6 +4,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
+#include <vector>
 #include <ctime>
 #include <string>
 #include <thread>
@@ -221,12 +224,158 @@ bool AccurateSleep(const std::chrono::nanoseconds duration, std::chrono::nanosec
 
 #ifdef _WIN32
 
+namespace {
+
+// Hybrid CPU (Intel 12th gen and later: P-cores + E-cores) thread placement.
+//
+// Windows decides on its own whether a thread runs on a performance or an efficiency core.
+// The threads that pace the emulated console (GPU command processor, present/vblank, audio
+// output) and the game's own threads can end up on E-cores, which shows up as stutter and
+// uneven frame pacing. On hybrid CPUs we steer those threads to the P-cores with CPU sets
+// (a scheduling preference, not a hard affinity) and opt them out of power throttling (EcoQoS).
+//
+// SHADPS4_HYBRID_CPU environment variable: 0 = off, 1 = emulator timing threads only,
+// 2 = timing threads + game threads (default).
+
+enum class HybridThreadClass {
+    Timing,     // Paces the emulated console: must not be starved
+    Game,       // Game (guest) threads and the main emulator thread
+    Background, // Everything else: left to the OS scheduler
+};
+
+HybridThreadClass ClassifyThread(std::string_view name) {
+    constexpr std::string_view host_prefix = "shadPS4:";
+    if (!name.starts_with(host_prefix)) {
+        // Guest threads carry the game's own names, "Game:Main" is the game's main thread.
+        return HybridThreadClass::Game;
+    }
+    name.remove_prefix(host_prefix.size());
+    if (name.starts_with("GpuCommandProcessor") || name.starts_with("PresentThread") ||
+        name.starts_with("AudioOutputThread") || name.starts_with("GpuSched")) {
+        return HybridThreadClass::Timing;
+    }
+    if (name == "Main") {
+        return HybridThreadClass::Game;
+    }
+    return HybridThreadClass::Background;
+}
+
+struct HybridCpuTopology {
+    int mode = 2;
+    bool is_hybrid = false;
+    std::vector<ULONG> performance_sets;
+
+    HybridCpuTopology() {
+        if (const char* env = std::getenv("SHADPS4_HYBRID_CPU"); env && *env) {
+            mode = std::clamp(std::atoi(env), 0, 2);
+        }
+        if (mode == 0) {
+            LOG_INFO(Common, "Hybrid CPU thread placement disabled by SHADPS4_HYBRID_CPU=0");
+            return;
+        }
+
+        ULONG length = 0;
+        GetSystemCpuSetInformation(nullptr, 0, &length, GetCurrentProcess(), 0);
+        if (length == 0) {
+            return;
+        }
+        std::vector<u8> buffer(length);
+        auto* info = reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data());
+        if (!GetSystemCpuSetInformation(info, length, &length, GetCurrentProcess(), 0)) {
+            LOG_WARNING(Common, "GetSystemCpuSetInformation failed: {}", GetLastErrorMsg());
+            return;
+        }
+
+        struct CpuSet {
+            ULONG id;
+            BYTE efficiency_class;
+        };
+        std::vector<CpuSet> sets;
+        BYTE min_class = 0xFF;
+        BYTE max_class = 0;
+        for (ULONG offset = 0; offset < length;) {
+            const auto* entry =
+                reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + offset);
+            if (entry->Size == 0) {
+                break;
+            }
+            if (entry->Type == CpuSetInformation) {
+                const BYTE cls = entry->CpuSet.EfficiencyClass;
+                sets.push_back({entry->CpuSet.Id, cls});
+                min_class = std::min(min_class, cls);
+                max_class = std::max(max_class, cls);
+            }
+            offset += entry->Size;
+        }
+
+        // Higher efficiency class = faster core. Homogeneous CPUs report a single class.
+        if (sets.empty() || min_class == max_class) {
+            LOG_INFO(Common, "Hybrid CPU thread placement: CPU is not hybrid, nothing to do");
+            return;
+        }
+        for (const auto& set : sets) {
+            if (set.efficiency_class == max_class) {
+                performance_sets.push_back(set.id);
+            }
+        }
+        is_hybrid = true;
+
+        // Keep the whole process out of EcoQoS so Windows does not move it to E-cores
+        // when the window loses focus.
+        PROCESS_POWER_THROTTLING_STATE process_state{};
+        process_state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        process_state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        process_state.StateMask = 0;
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &process_state,
+                              sizeof(process_state));
+
+        LOG_INFO(Common,
+                 "Hybrid CPU thread placement: {} of {} logical processors are P-cores, mode {}",
+                 performance_sets.size(), sets.size(), mode);
+    }
+};
+
+const HybridCpuTopology& GetHybridCpuTopology() {
+    static const HybridCpuTopology topology;
+    return topology;
+}
+
+void ApplyHybridPlacement(std::string_view name) {
+    const auto& topology = GetHybridCpuTopology();
+    if (!topology.is_hybrid) {
+        return;
+    }
+    const auto cls = ClassifyThread(name);
+    const bool steer = cls == HybridThreadClass::Timing ||
+                       (cls == HybridThreadClass::Game && topology.mode >= 2);
+    if (!steer) {
+        return;
+    }
+
+    const HANDLE thread = GetCurrentThread();
+    THREAD_POWER_THROTTLING_STATE thread_state{};
+    thread_state.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+    thread_state.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+    thread_state.StateMask = 0;
+    SetThreadInformation(thread, ThreadPowerThrottling, &thread_state, sizeof(thread_state));
+
+    if (!SetThreadSelectedCpuSets(thread, topology.performance_sets.data(),
+                                  static_cast<ULONG>(topology.performance_sets.size()))) {
+        LOG_WARNING(Common, "Failed to steer thread '{}' to P-cores: {}", name,
+                    GetLastErrorMsg());
+    }
+}
+
+} // namespace
+
 // Sets the debugger-visible name of the current thread.
 void SetCurrentThreadName(const char* name) {
     if (Libraries::Kernel::g_curthread) {
         Libraries::Kernel::g_curthread->name = name;
     }
     SetThreadDescription(GetCurrentThread(), UTF8ToUTF16W(name).data());
+    // Every emulator and game thread names itself as it starts, so this one place sees them all.
+    ApplyHybridPlacement(name);
 }
 
 void SetThreadName(void* thread, const char* name) {
