@@ -142,12 +142,15 @@ void Liverpool::ProcessCommands() {
 }
 
 void Liverpool::SignalFenceWrite(bool deferred, void* address, u64 data, u32 num_bytes,
-                                 std::optional<Platform::InterruptId> irq) {
-    const auto signal = [address, data, num_bytes, irq] {
+                                 std::optional<Platform::InterruptId> irq, bool tracked) {
+    const auto signal = [address, data, num_bytes, irq, tracked] {
         if (num_bytes != 0) {
-            // Plain store when the label is outside tracked guest memory, as the hardware does.
-            if (!Core::Memory::Instance()->TryWriteBacking(address, &data, num_bytes)) {
+            if (tracked) {
+                // A plain store goes through page tracking, so caches that hold this memory
+                // (e.g. a shader reading the label) see the new value.
                 std::memcpy(address, &data, num_bytes);
+            } else {
+                ASSERT(Core::Memory::Instance()->TryWriteBacking(address, &data, num_bytes));
             }
         }
         if (irq) {
@@ -1324,7 +1327,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             SignalFenceWrite(defer_release, release_address, release_data, release_bytes,
                              release_irq ? std::optional{static_cast<Platform::InterruptId>(
                                                queue.pipe_id)}
-                                         : std::nullopt);
+                                         : std::nullopt,
+                             /*tracked=*/true);
             break;
         }
         case PM4ItOpcode::EventWrite: {
