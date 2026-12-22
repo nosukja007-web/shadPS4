@@ -142,7 +142,9 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         LOG_INFO(Render, "RBT addr={:#x} size={:#x} write={} async={}", device_addr, size, is_write,
                  async);
     }
-    const auto flush_request = [this, device_addr, size, is_write, async] {
+    // A read fault from a guest thread: the CPU is consuming GPU results here.
+    const bool cpu_read_fault = !is_write && !assume_locks;
+    const auto flush_request = [this, device_addr, size, is_write, async, cpu_read_fault] {
         const u32 first_block = device_addr >> block_shift;
         const u32 last_block = (device_addr + size - 1) >> block_shift;
         const auto* arena = GetArena(first_block, last_block);
@@ -156,6 +158,10 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         const VAddr window_end = std::min<VAddr>(
             std::max<VAddr>(window_start + WindowSize, device_addr + size), arena_end);
         DownloadMemory(arena, window_start, window_end - window_start, async);
+        if (cpu_read_fault && FenceReadbackEnabled()) {
+            hot_readback_ranges.Add(window_start, window_end - window_start);
+            has_hot_readbacks = true;
+        }
         if (is_write) {
             memory_tracker->MarkRegionAsCpuModified(device_addr, size);
         }
@@ -165,6 +171,89 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
     } else {
         liverpool->SendCommand<true>(std::move(flush_request));
     }
+}
+
+bool BufferCache::FenceReadbackEnabled() {
+    // SHADPS4_FENCE_READBACK=0 turns fence-time readback prefetching off.
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADPS4_FENCE_READBACK");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
+
+bool BufferCache::PrefetchHotReadbacks() {
+    // Without this, every CPU read of GPU-written memory faults and stalls the guest thread
+    // while the command processor drains the whole GPU (Scheduler::Finish) for one window.
+    // Games read back the same memory frame after frame, after waiting on a fence, so at each
+    // fence the windows that faulted before are downloaded in one batch, their pages are
+    // unprotected, and the fence is signalled only after the data is in guest memory.
+    if (!has_hot_readbacks) {
+        return false;
+    }
+    constexpr u64 HotReadbackLifetime = 4096;
+    if (++hot_readback_fences >= HotReadbackLifetime) {
+        hot_readback_fences = 0;
+        hot_readback_ranges.Clear();
+        has_hot_readbacks = false;
+        return false;
+    }
+
+    struct Island {
+        const Buffer* arena;
+        VAddr addr;
+        u64 size;
+        u64 dst_offset;
+    };
+    // Bounds the copy done per fence; whatever is left is still fetched on fault.
+    constexpr u64 MaxPrefetchBytes = 64_MB;
+    std::vector<Island> islands;
+    u64 total_size_bytes = 0;
+    hot_readback_ranges.ForEach([&](VAddr hot_start, VAddr hot_end) {
+        gpu_modified_ranges.ForEachInRange(
+            hot_start, hot_end - hot_start, [&](VAddr start, VAddr end) {
+                const Buffer* arena = address_space[start >> ARENA_PAGE_BITS];
+                if (!arena || end > arena->cpu_addr + arena->size_bytes ||
+                    total_size_bytes + (end - start) > MaxPrefetchBytes) {
+                    return;
+                }
+                islands.push_back({arena, start, end - start, total_size_bytes});
+                total_size_bytes += Common::AlignUp(end - start, 64);
+            });
+    });
+    if (islands.empty()) {
+        return false;
+    }
+
+    const auto download =
+        staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached, 16, true);
+    boost::container::small_vector<vk::BufferCopy, 16> copies;
+    for (size_t i = 0; i < islands.size(); ++i) {
+        const auto& island = islands[i];
+        copies.push_back(vk::BufferCopy{
+            .srcOffset = island.addr - island.arena->cpu_addr,
+            .dstOffset = download.offset + island.dst_offset,
+            .size = island.size,
+        });
+        if (i + 1 == islands.size() || islands[i + 1].arena != island.arena) {
+            runtime.CopyBuffer(island.arena, download.buffer, copies);
+            copies.clear();
+        }
+        // From here on the CPU copy is the valid one: a CPU read after the fence must not
+        // fault, and a GPU write recorded after this point marks the range again.
+        gpu_modified_ranges.Subtract(island.addr, island.size);
+        memory_tracker->UnmarkRegionAsGpuModified(island.addr, island.size, false);
+    }
+
+    scheduler.DeferPriorityOperation([this, download, islands = std::move(islands)] {
+        download.Invalidate();
+        for (const auto& island : islands) {
+            memory->TryWriteBacking(std::bit_cast<u8*>(island.addr),
+                                    download.mapped + island.dst_offset, island.size);
+        }
+        staging_pool.FreeDeferred(download);
+    });
+    return true;
 }
 
 void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size, bool async) {

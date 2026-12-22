@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <optional>
 #include <unordered_map>
 #include "common/recursive_lock.h"
@@ -94,7 +95,13 @@ public:
     u64 Flush();
     void Finish();
     void OnSubmit();
-    void OnFence();
+    /// Runs at every GPU fence (EOP / EOS / RELEASE_MEM). Returns true when the fence's memory
+    /// write and interrupt must go through SignalFence instead of happening right away.
+    bool OnFence();
+
+    /// Writes a fence value / raises its interrupt once the GPU work and the readbacks queued
+    /// before it are done. Keeps fences in order: once one is deferred, later ones follow it.
+    void SignalFence(Common::UniqueFunction<void>&& signal);
 
     PipelineCache& GetPipelineCache() {
         return pipeline_cache;
@@ -167,6 +174,8 @@ private:
     PipelineCache pipeline_cache;
     const bool host_markers_enabled;
     const bool guest_markers_enabled;
+    /// Fences waiting in SignalFence for their GPU work / readbacks to finish.
+    std::atomic<u32> deferred_fences{0};
 
     struct ImageBinding {
         VideoCore::ImageId image_id;

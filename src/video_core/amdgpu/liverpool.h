@@ -7,6 +7,7 @@
 #include <coroutine>
 #include <exception>
 #include <mutex>
+#include <optional>
 #include <semaphore>
 #include <span>
 #include <thread>
@@ -17,6 +18,7 @@
 #include "common/slot_vector.h"
 #include "common/types.h"
 #include "common/unique_function.h"
+#include "core/platform.h"
 #include "video_core/amdgpu/cb_db_extent.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/amdgpu/regs.h"
@@ -203,6 +205,12 @@ private:
     void ProcessCommands();
     void ProcessCeQueue();
     void Process(std::stop_token stoken);
+    /// Writes a fence label and/or raises its interrupt, now or (deferred) once the GPU work
+    /// and readbacks before it are done.
+    void SignalFenceWrite(bool deferred, void* address, u64 data, u32 num_bytes,
+                          std::optional<Platform::InterruptId> irq);
+    /// WRITE_DATA to memory, deferred like a fence when needed.
+    void SignalWriteData(bool deferred, void* address, const u32* data, u32 num_bytes);
     void HandleGetLodStats(const PM4CmdGetLodStats* get_lod);
 
     struct GpuQueue {

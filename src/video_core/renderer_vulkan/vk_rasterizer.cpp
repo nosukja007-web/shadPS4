@@ -501,8 +501,22 @@ void Rasterizer::OnSubmit() {
     runtime.TickFrame();
 }
 
-void Rasterizer::OnFence() {
+bool Rasterizer::OnFence() {
     texture_cache.ProcessDownloadImages();
+    const bool prefetched = buffer_cache.PrefetchHotReadbacks();
+    // A fence written before an earlier deferred one would let the game see them out of order.
+    return prefetched || deferred_fences.load(std::memory_order_acquire) > 0;
+}
+
+void Rasterizer::SignalFence(Common::UniqueFunction<void>&& signal) {
+    deferred_fences.fetch_add(1, std::memory_order_acq_rel);
+    // Same FIFO thread as the readback write-backs queued before it, so the game only sees the
+    // fence after the data it guards is in guest memory.
+    scheduler.DeferPriorityOperation([this, signal = std::move(signal)]() mutable {
+        signal();
+        deferred_fences.fetch_sub(1, std::memory_order_acq_rel);
+    });
+    scheduler.Flush();
 }
 
 bool Rasterizer::BindResources(const Pipeline* pipeline) {

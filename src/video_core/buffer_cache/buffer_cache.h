@@ -101,6 +101,12 @@ public:
     void ReadMemory(VAddr device_addr, u64 size, bool is_write = false, bool async = false,
                     bool assume_locks = false);
 
+    /// Downloads, ahead of time, GPU-written memory that the CPU has been reading after fences.
+    /// Called at every GPU fence. The data reaches guest memory from the priority pending-ops
+    /// thread once the GPU is done, so the fence signal must be deferred behind it.
+    /// Returns true if any download was queued.
+    bool PrefetchHotReadbacks();
+
     /// Flushes GPU modified ranges of the uncovered part of the edge pages of an image.
     void ReadEdgeImagePages(const Image& image);
 
@@ -146,6 +152,8 @@ private:
 
     void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size, bool async);
 
+    static bool FenceReadbackEnabled();
+
     bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
                            bool is_texel_buffer);
 
@@ -167,6 +175,12 @@ private:
     Buffer gds_buffer;
     std::unique_ptr<Buffer> null_index_buffer;
     RangeSet gpu_modified_ranges;
+    /// Memory windows the CPU read back from the GPU through access faults (see
+    /// PrefetchHotReadbacks). Forgotten every HotReadbackLifetime fences so it follows the
+    /// game's current working set.
+    RangeSet hot_readback_ranges;
+    bool has_hot_readbacks{};
+    u64 hot_readback_fences{};
 
     std::unique_ptr<FaultManager> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;
