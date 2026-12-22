@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <thread>
 #include <chrono>
 #include <cstdlib>
 #include <magic_enum/magic_enum.hpp>
@@ -145,6 +146,10 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
     // A read fault from a guest thread: the CPU is consuming GPU results here.
     const bool cpu_read_fault = !is_write && !assume_locks;
     const auto flush_request = [this, device_addr, size, is_write, async, cpu_read_fault] {
+        // A prefetch may hold this window's data (no longer in gpu_modified_ranges) on its way
+        // to guest memory: let it land before the pages are unprotected.
+        WaitPrefetchedReadbacks();
+        DrainPrefetchedReadbacks();
         const u32 first_block = device_addr >> block_shift;
         const u32 last_block = (device_addr + size - 1) >> block_shift;
         const auto* arena = GetArena(first_block, last_block);
@@ -188,6 +193,7 @@ bool BufferCache::PrefetchHotReadbacks() {
     // Games read back the same memory frame after frame, after waiting on a fence, so at each
     // fence the windows that faulted before are downloaded in one batch, their pages are
     // unprotected, and the fence is signalled only after the data is in guest memory.
+    DrainPrefetchedReadbacks();
     if (!has_hot_readbacks) {
         return false;
     }
@@ -239,12 +245,13 @@ bool BufferCache::PrefetchHotReadbacks() {
             runtime.CopyBuffer(island.arena, download.buffer, copies);
             copies.clear();
         }
-        // From here on the CPU copy is the valid one: a CPU read after the fence must not
-        // fault, and a GPU write recorded after this point marks the range again.
+        // The download now holds this data: a GPU write recorded after this point marks the
+        // range again. The pages stay protected until the data is in guest memory (see
+        // DrainPrefetchedReadbacks), so the CPU never reads or writes them before that.
         gpu_modified_ranges.Subtract(island.addr, island.size);
-        memory_tracker->UnmarkRegionAsGpuModified(island.addr, island.size, false);
     }
 
+    prefetch_inflight.fetch_add(1, std::memory_order_acq_rel);
     scheduler.DeferPriorityOperation([this, download, islands = std::move(islands)] {
         download.Invalidate();
         for (const auto& island : islands) {
@@ -252,8 +259,43 @@ bool BufferCache::PrefetchHotReadbacks() {
                                     download.mapped + island.dst_offset, island.size);
         }
         staging_pool.FreeDeferred(download);
+        {
+            std::scoped_lock lk{prefetched_mutex};
+            for (const auto& island : islands) {
+                prefetched_done.emplace_back(island.addr, island.size);
+            }
+        }
+        prefetch_inflight.fetch_sub(1, std::memory_order_acq_rel);
     });
     return true;
+}
+
+void BufferCache::WaitPrefetchedReadbacks() {
+    if (prefetch_inflight.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    // The prefetch copies may still be recorded in the current command buffer.
+    scheduler.Flush();
+    while (prefetch_inflight.load(std::memory_order_acquire) != 0) {
+        std::this_thread::yield();
+    }
+}
+
+void BufferCache::DrainPrefetchedReadbacks() {
+    std::vector<std::pair<VAddr, u64>> done;
+    {
+        std::scoped_lock lk{prefetched_mutex};
+        if (prefetched_done.empty()) {
+            return;
+        }
+        done.swap(prefetched_done);
+    }
+    for (const auto& [addr, size] : done) {
+        // Parts the GPU wrote again after the prefetch stay protected.
+        gpu_modified_ranges.ForEachNotInRange(addr, size, [&](VAddr start, u64 gap) {
+            memory_tracker->UnmarkRegionAsGpuModified(start, gap, false);
+        });
+    }
 }
 
 void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size, bool async) {

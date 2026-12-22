@@ -860,8 +860,13 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                              fmt::ptr(address), data_size, write_data->data[0]);
                 }
                 if (!write_data->wr_one_addr.Value()) {
-                    const bool defer_write = rasterizer && rasterizer->OnFence();
-                    SignalWriteData(defer_write, address, write_data->data, data_size);
+                    // WRITE_DATA is an ordered store in the command stream: later packets and
+                    // shaders (and the command processor itself) read what it wrote, so it is
+                    // never deferred, and no readback is prefetched here.
+                    if (rasterizer) {
+                        rasterizer->OnWriteData();
+                    }
+                    SignalWriteData(false, address, write_data->data, data_size);
                 } else {
                     UNREACHABLE();
                 }
@@ -1267,8 +1272,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                          write_data->Address<void*>(), data_size, write_data->data[0]);
             }
             if (!write_data->wr_one_addr.Value()) {
-                const bool defer_write = rasterizer && rasterizer->OnFence();
-                SignalWriteData(defer_write, write_data->Address<void*>(), write_data->data,
+                // Ordered store, never deferred (see the graphics WRITE_DATA case).
+                if (rasterizer) {
+                    rasterizer->OnWriteData();
+                }
+                SignalWriteData(false, write_data->Address<void*>(), write_data->data,
                                 data_size);
             } else {
                 UNREACHABLE();

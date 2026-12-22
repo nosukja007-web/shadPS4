@@ -97,6 +97,9 @@ public:
     void OnSubmit();
     /// Runs at every GPU fence (EOP / EOS / RELEASE_MEM). Returns true when the fence's memory
     /// write and interrupt must go through SignalFence instead of happening right away.
+    /// Runs at a WRITE_DATA packet: finishes pending image downloads like the old OnFence, but
+    /// prefetches nothing, since the store it precedes is never deferred.
+    void OnWriteData();
     bool OnFence();
 
     /// Writes a fence value / raises its interrupt once the GPU work and the readbacks queued

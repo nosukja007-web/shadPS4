@@ -3,7 +3,10 @@
 
 #pragma once
 
+#include <atomic>
 #include <deque>
+#include <mutex>
+#include <vector>
 #include <boost/container/small_vector.hpp>
 
 #include "common/enum.h"
@@ -107,6 +110,10 @@ public:
     /// Returns true if any download was queued.
     bool PrefetchHotReadbacks();
 
+    /// Unprotects prefetched readback windows whose data has reached guest memory, except
+    /// the parts the GPU has written again since. Command processor thread only.
+    void DrainPrefetchedReadbacks();
+
     /// Flushes GPU modified ranges of the uncovered part of the edge pages of an image.
     void ReadEdgeImagePages(const Image& image);
 
@@ -154,6 +161,10 @@ private:
 
     static bool FenceReadbackEnabled();
 
+
+    /// Waits until every queued prefetch has written its data to guest memory.
+    void WaitPrefetchedReadbacks();
+
     bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
                            bool is_texel_buffer);
 
@@ -181,6 +192,11 @@ private:
     RangeSet hot_readback_ranges;
     bool has_hot_readbacks{};
     u64 hot_readback_fences{};
+    /// Prefetches queued but not yet written to guest memory.
+    std::atomic<u32> prefetch_inflight{};
+    /// Prefetched windows already in guest memory, waiting to be unprotected.
+    std::mutex prefetched_mutex;
+    std::vector<std::pair<VAddr, u64>> prefetched_done;
 
     std::unique_ptr<FaultManager> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;
