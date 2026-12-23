@@ -1785,6 +1785,14 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
     return true;
 }
 
+void Rasterizer::SyncGpuWrittenMemory(VAddr addr, u64 size) {
+    if (EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Disabled ||
+        !IsMapped(addr, size) || !buffer_cache.IsRegionGpuModified(addr, size)) {
+        return;
+    }
+    buffer_cache.ReadMemory(addr, size, false, false, /*assume_locks=*/true);
+}
+
 bool Rasterizer::IsMapped(VAddr addr, u64 size) {
     if (size == 0) {
         // There is no memory, so not mapped.

@@ -208,6 +208,10 @@ private:
     /// Writes a fence label and/or raises its interrupt.
     void SignalFenceWrite(void* address, u64 data, u32 num_bytes,
                           std::optional<Platform::InterruptId> irq, bool tracked = false);
+    /// Tests a WAIT_REG_MEM condition, fetching GPU-written memory first.
+    bool TestWaitRegMem(const PM4CmdWaitRegMem* wait_reg_mem);
+    /// Gives the core up while every queue waits on the CPU.
+    void IdleBackoff(u32 idle_rounds);
     void HandleGetLodStats(const PM4CmdGetLodStats* get_lod);
 
     struct GpuQueue {
@@ -244,6 +248,8 @@ private:
     std::jthread process_thread{};
     std::atomic<u32> num_submits{};
     std::atomic<u32> num_commands{};
+    /// Packets and commands executed, to tell rounds that made progress from idle ones.
+    u64 packets_processed{};
     std::atomic<bool> submit_done{};
     std::mutex submit_mutex;
     std::condition_variable_any submit_cv;

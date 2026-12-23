@@ -138,7 +138,30 @@ void Liverpool::ProcessCommands() {
             --num_commands;
         }
         callback();
+        ++packets_processed;
     }
+}
+
+bool Liverpool::TestWaitRegMem(const PM4CmdWaitRegMem* wait_reg_mem) {
+    // The value may come from a shader or DMA write that so far only exists in GPU memory
+    // (with relaxed readbacks nothing faults to fetch it), so the wait would never end.
+    if (rasterizer && wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory) {
+        rasterizer->SyncGpuWrittenMemory(wait_reg_mem->Address<VAddr>(), sizeof(u32));
+    }
+    return wait_reg_mem->Test(regs.reg_array);
+}
+
+void Liverpool::IdleBackoff(u32 idle_rounds) {
+    // Every queue is parked in a wait (WAIT_REG_MEM, semaphores, CE/DE counters) on a value
+    // the game's CPU threads have yet to write. Spinning through the queues at full speed
+    // here takes a fast core away from exactly those threads, so give the core up instead:
+    // first by yielding the time slice, then, after a while, with short high-resolution sleeps.
+    constexpr u32 YieldRounds = 256;
+    if (idle_rounds < YieldRounds) {
+        std::this_thread::yield();
+        return;
+    }
+    Common::AccurateSleep(std::chrono::microseconds(50), nullptr, false);
 }
 
 void Liverpool::SignalFenceWrite(void* address, u64 data, u32 num_bytes,
@@ -177,12 +200,23 @@ void Liverpool::Process(std::stop_token stoken) {
         VideoCore::StartCapture();
 
         curr_qid = -1;
+        u64 round_start_packets = packets_processed;
+        u32 idle_rounds = 0;
 
         while ((num_submits || num_commands) && !stoken.stop_requested()) {
             ProcessCommands();
             ProcessCeQueue();
 
             curr_qid = (curr_qid + 1) % num_mapped_queues;
+            if (curr_qid == 0) {
+                // A whole round over the queues without a single packet: all are waiting.
+                if (packets_processed == round_start_packets) {
+                    IdleBackoff(idle_rounds++);
+                } else {
+                    idle_rounds = 0;
+                }
+                round_start_packets = packets_processed;
+            }
 
             auto& queue = mapped_queues[curr_qid];
 
@@ -231,6 +265,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
 
     while (!ccb.empty()) {
         ProcessCommands();
+        ++packets_processed;
 
         const auto* header = reinterpret_cast<const PM4Header*>(ccb.data());
         const u32 type = header->type;
@@ -302,6 +337,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
     const auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
     while (!dcb.empty()) {
         ProcessCommands();
+        ++packets_processed;
 
         const auto* header = reinterpret_cast<const PM4Header*>(dcb.data());
         const u32 type = header->type;
@@ -928,7 +964,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     }
                     break;
                 }
-                while (!wait_reg_mem->Test(regs.reg_array)) {
+                while (!TestWaitRegMem(wait_reg_mem)) {
                     YIELD_GFX();
                 }
                 break;
@@ -1031,6 +1067,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
     }
     while (!acb.empty()) {
         ProcessCommands();
+        ++packets_processed;
 
         auto* header = reinterpret_cast<const PM4Header*>(acb.data());
 
@@ -1286,7 +1323,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                          u32(wait_reg_mem->mem_space.Value()), u32(wait_reg_mem->function.Value()),
                          wait_reg_mem->ref, wait_reg_mem->mask, wait_reg_mem->Test(regs.reg_array));
             }
-            while (!wait_reg_mem->Test(regs.reg_array)) {
+            while (!TestWaitRegMem(wait_reg_mem)) {
                 YIELD_ASC(vqid);
             }
             break;

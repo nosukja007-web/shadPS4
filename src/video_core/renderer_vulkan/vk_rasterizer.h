@@ -87,6 +87,9 @@ public:
     std::pair<const VideoCore::Buffer*, u64> SnapshotBuffer(const VideoCore::Buffer* src,
                                                            u64 src_offset, u64 size);
     bool IsMapped(VAddr addr, u64 size);
+    /// Copies GPU-written data in the range back to guest memory, if there is any.
+    /// Command processor thread only.
+    void SyncGpuWrittenMemory(VAddr addr, u64 size);
     void MapMemory(VAddr addr, u64 size);
     void RegisterMemory(VAddr addr, u64 size);
     void UnmapMemory(VAddr addr, u64 size);
