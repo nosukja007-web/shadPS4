@@ -441,7 +441,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             lhs_block_size != rhs_block_size) {
             // Very likely this kind of overlap is caused by allocation from a pool.
             if (safe_to_delete) {
-                FreeImage(cache_image_id);
+                EvictOverlappedImage(cache_image_id);
             }
             return {merged_image_id, -1, -1};
         }
@@ -489,7 +489,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
         // Likely the address is reused for a image with a different tiling mode.
         if (image_info.tile_mode != cache_image.info.tile_mode) {
             if (safe_to_delete) {
-                FreeImage(cache_image_id);
+                EvictOverlappedImage(cache_image_id);
             }
             return {merged_image_id, -1, -1};
         }
@@ -622,7 +622,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
 
         // Image isn't a subresource but a chance overlap.
         if (safe_to_delete) {
-            FreeImage(cache_image_id);
+            EvictOverlappedImage(cache_image_id);
         }
 
         return {{}, -1, -1};
@@ -638,7 +638,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                         GetImage(merged_image_id).binding.is_target = 1u;
                     }
 
-                    FreeImage(cache_image_id);
+                    EvictOverlappedImage(cache_image_id);
                     return {merged_image_id, -1, -1};
                 }
 
@@ -660,6 +660,15 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
     }
 
     return {merged_image_id, -1, -1};
+}
+
+void TextureCache::EvictOverlappedImage(ImageId image_id) {
+    // The image is dropped because another one now claims its memory. Whatever the GPU wrote
+    // into it and guest memory doesn't hold yet would be lost, and the image created in its
+    // place would be filled from stale memory. Store it to the buffer arena first so memory
+    // (CPU reads, buffer binds and new images alike) stays the one place that holds the data.
+    buffer_cache.StoreImageToArena(slot_images[image_id]);
+    FreeImage(image_id);
 }
 
 ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {

@@ -110,6 +110,10 @@ public:
     /// Returns true if a copy was queued.
     bool PrefetchHotReadbacks();
 
+    /// Stores GPU-written contents of an image that guest memory doesn't hold yet into the
+    /// buffer arena and marks the range GPU-modified. Returns true if anything was stored.
+    bool StoreImageToArena(Image& image);
+
     /// Flushes GPU modified ranges of the uncovered part of the edge pages of an image.
     void ReadEdgeImagePages(const Image& image);
 

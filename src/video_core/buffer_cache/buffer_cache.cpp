@@ -466,6 +466,28 @@ bool BufferCache::SyncStaleImagesToArena(const Buffer* arena, VAddr device_addr,
     return synced;
 }
 
+bool BufferCache::StoreImageToArena(Image& image) {
+    const VAddr image_addr = image.info.guest_address;
+    const u64 image_size = image.info.guest_size;
+    // Same conditions as SyncStaleImagesToArena: GPU contents newer than memory that can be
+    // stored back bit-exact.
+    if (False(image.flags & ImageFlagBits::ArenaStale) || !image.CanBeDownloaded() ||
+        image.IsScaled() || image_size == 0) {
+        return false;
+    }
+    const u64 first_block = image_addr >> block_shift;
+    const u64 last_block = (image_addr + image_size - 1) >> block_shift;
+    const auto* arena = GetArena(first_block, last_block);
+    if (!SyncStaleImagesToArena(arena, image_addr, image_size)) {
+        return false;
+    }
+    // The arena is now newer than guest memory here: CPU reads must fetch it and new images
+    // created over this memory must be filled from it.
+    MarkRegionAsGpuModified(image_addr, image_size);
+    CpuProf::Count(30, "evicted image stored");
+    return true;
+}
+
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size) {
     // Another image the GPU wrote into this memory (e.g. one mip of a chain bound on its own)
     // has to be stored to the arena first, or the upload reads stale guest memory.
