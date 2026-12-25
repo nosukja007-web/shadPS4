@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <span>
 #include <thread>
 #include <magic_enum/magic_enum.hpp>
@@ -9,6 +10,7 @@
 #include "common/debug.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
+#include "common/thread.h"
 #include "core/file_sys/fs.h"
 #include "core/libraries/kernel/equeue.h"
 #include "core/libraries/kernel/kernel.h"
@@ -405,6 +407,18 @@ bool EqueueInternal::AddSmallTimer(EqueueEvent& ev) {
     return true;
 }
 
+namespace {
+// Remaining time below which the waiter spins (yields) instead of sleeping, to keep timer
+// precision independent of the OS timer resolution.
+constexpr std::chrono::microseconds SmallTimerSpinWindow{100};
+constexpr std::chrono::microseconds SmallTimerMaxSleep{1000};
+// SHADPS4_SMALL_TIMER_SLEEP=0 restores the old pure spin wait.
+const bool SmallTimerSleep = [] {
+    const char* env = std::getenv("SHADPS4_SMALL_TIMER_SLEEP");
+    return !(env && env[0] == '0');
+}();
+} // namespace
+
 int EqueueInternal::WaitForSmallTimer(OrbisKernelEvent* ev, int num, u32 micros) {
     ASSERT(num >= 1);
 
@@ -414,6 +428,7 @@ int EqueueInternal::WaitForSmallTimer(OrbisKernelEvent* ev, int num, u32 micros)
     int count = 0;
     do {
         curr_clock = std::chrono::steady_clock::now();
+        auto next_expiry = std::chrono::steady_clock::time_point::max();
         {
             std::scoped_lock lock{m_mutex};
             for (auto it = m_small_timers.begin(); it != m_small_timers.end() && count < num;) {
@@ -429,8 +444,25 @@ int EqueueInternal::WaitForSmallTimer(OrbisKernelEvent* ev, int num, u32 micros)
 
             if (count > 0)
                 return count;
+
+            for (const auto& [id, st] : m_small_timers) {
+                next_expiry = std::min(next_expiry, st.added + st.interval);
+            }
         }
-        std::this_thread::yield();
+
+        // Sleep until shortly before the nearest timer (or the caller's timeout) instead of
+        // spinning: a spinning waiter takes a whole core away from the game's own threads.
+        // Sleeps are capped so timers added or removed meanwhile are picked up soon.
+        const auto target = std::min(next_expiry, wait_end_us);
+        const auto remaining = target - std::chrono::steady_clock::now();
+        if (SmallTimerSleep && remaining > SmallTimerSpinWindow) {
+            Common::AccurateSleep(
+                std::min<std::chrono::nanoseconds>(remaining - SmallTimerSpinWindow,
+                                                   SmallTimerMaxSleep),
+                nullptr, false);
+        } else {
+            std::this_thread::yield();
+        }
     } while (curr_clock < wait_end_us);
 
     return 0;
