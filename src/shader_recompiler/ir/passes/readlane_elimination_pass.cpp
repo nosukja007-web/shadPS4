@@ -18,33 +18,30 @@ static IR::Inst* SearchChain(IR::Inst* inst, u32 lane) {
     return inst;
 }
 
-static bool IsPossibleToEliminate(IR::Inst* inst, u32 lane) {
-    // Breadth-first search visiting the right most arguments first
+/// Maps an instruction to the value it holds in a single lane.
+using LaneMap = std::unordered_map<IR::Inst*, IR::Value>;
+
+static bool HasWriteLane(IR::Inst* inst, u32 lane) {
+    // Breadth-first search over the phis that merge the register
     boost::container::small_vector<IR::Inst*, 16> visited;
     std::queue<IR::Inst*> queue;
     queue.push(inst);
 
     while (!queue.empty()) {
-        // Pop one instruction from the queue
         IR::Inst* inst{queue.front()};
         queue.pop();
 
-        // If it's a WriteLane search for possible candidates
         if (inst = SearchChain(inst, lane); inst->GetOpcode() == IR::Opcode::WriteLane) {
-            // We found a possible write lane source, stop looking here.
+            return true;
+        }
+        if (inst->GetOpcode() != IR::Opcode::Phi) {
             continue;
         }
-        // If there are other instructions in-between that use the value we can't eliminate.
-        if (inst->GetOpcode() != IR::Opcode::ReadLane && inst->GetOpcode() != IR::Opcode::Phi &&
-            inst->GetOpcode() != IR::Opcode::UndefU32) {
-            return false;
-        }
         for (size_t arg = inst->NumArgs(); arg--;) {
-            auto arg_value{inst->Arg(arg)};
+            const auto arg_value{inst->Arg(arg)};
             if (arg_value.IsImmediate()) {
                 continue;
             }
-            // Queue instruction if it hasn't been visited
             IR::Inst* arg_inst{arg_value.Inst()};
             if (std::ranges::find(visited, arg_inst) == visited.end()) {
                 visited.push_back(arg_inst);
@@ -52,12 +49,10 @@ static bool IsPossibleToEliminate(IR::Inst* inst, u32 lane) {
             }
         }
     }
-    return true;
+    return false;
 }
 
-using PhiMap = std::unordered_map<IR::Inst*, IR::Value>;
-
-static IR::Value GetRealValue(PhiMap& phi_map, IR::Inst* inst, u32 lane) {
+static IR::Value GetRealValue(LaneMap& lane_map, IR::Inst* inst, u32 lane) {
     // If this is a WriteLane op search the chain for a possible candidate.
     if (inst = SearchChain(inst, lane); inst->GetOpcode() == IR::Opcode::WriteLane) {
         return inst->Arg(1);
@@ -66,7 +61,7 @@ static IR::Value GetRealValue(PhiMap& phi_map, IR::Inst* inst, u32 lane) {
     // If this is a phi, duplicate it and populate its arguments with real values.
     if (inst->GetOpcode() == IR::Opcode::Phi) {
         // We are in a phi cycle, use the already duplicated phi.
-        const auto [it, is_new_phi] = phi_map.try_emplace(inst);
+        const auto [it, is_new_phi] = lane_map.try_emplace(inst);
         if (!is_new_phi) {
             return it->second;
         }
@@ -83,7 +78,7 @@ static IR::Value GetRealValue(PhiMap& phi_map, IR::Inst* inst, u32 lane) {
         for (size_t arg_index = 0; arg_index < inst->NumArgs(); arg_index++) {
             IR::Value arg = inst->Arg(arg_index);
             if (!arg.IsImmediate()) {
-                arg = GetRealValue(phi_map, arg.Inst(), lane);
+                arg = GetRealValue(lane_map, arg.Inst(), lane);
             }
             phi_args.push_back(arg);
         }
@@ -95,11 +90,19 @@ static IR::Value GetRealValue(PhiMap& phi_map, IR::Inst* inst, u32 lane) {
     if (inst->GetOpcode() == IR::Opcode::UndefU32) {
         return IR::Value{inst};
     }
-    UNREACHABLE();
+    // The register held a regular vector value on this path, read the lane where it is defined.
+    const auto [it, is_new] = lane_map.try_emplace(inst);
+    if (is_new) {
+        const auto insert_point = std::next(IR::Block::InstructionList::s_iterator_to(*inst));
+        it->second = IR::Value{&*inst->GetParent()->PrependNewInst(
+            insert_point, IR::Opcode::ReadLane, {IR::Value{inst}, IR::Value{lane}})};
+    }
+    return it->second;
 }
 
 void ReadLaneEliminationPass(IR::Program& program) {
-    PhiMap phi_map;
+    // Shared by all reads of a lane, so that equal reads resolve to the same phis.
+    std::unordered_map<u32, LaneMap> lane_maps;
     std::vector<IR::Inst*> worklist;
     for (IR::Block* const block : program.blocks) {
         for (IR::Inst& inst : block->Instructions()) {
@@ -117,12 +120,11 @@ void ReadLaneEliminationPass(IR::Program& program) {
             // Check simple case of no control flow and phis
             if (prod = SearchChain(prod, lane); prod->GetOpcode() == IR::Opcode::WriteLane) {
                 replacement = prod->Arg(1);
-            } else if (prod->GetOpcode() == IR::Opcode::Phi && IsPossibleToEliminate(prod, lane)) {
-                replacement = GetRealValue(phi_map, prod, lane);
-                for (const auto& [_, phi_value] : phi_map) {
-                    worklist.push_back(phi_value.Inst());
-                }
-                phi_map.clear();
+            } else if (prod->GetOpcode() == IR::Opcode::Phi && HasWriteLane(prod, lane)) {
+                replacement = GetRealValue(lane_maps[lane], prod, lane);
+            } else {
+                // The skipped writes are to other lanes, read the register from before them.
+                inst.SetArg(0, IR::Value{prod});
             }
             if (replacement.IsEmpty()) {
                 continue;
@@ -134,6 +136,13 @@ void ReadLaneEliminationPass(IR::Program& program) {
                 }
             }
             inst.ReplaceUsesWith(replacement);
+        }
+    }
+    for (const auto& [lane, lane_map] : lane_maps) {
+        for (const auto& [_, value] : lane_map) {
+            if (value.Inst()->GetOpcode() == IR::Opcode::Phi) {
+                worklist.push_back(value.Inst());
+            }
         }
     }
     // Attempt to resolve phis that have become trivial

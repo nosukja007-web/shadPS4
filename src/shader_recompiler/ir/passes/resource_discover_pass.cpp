@@ -11,12 +11,6 @@
 
 namespace Shader::Optimization {
 
-static bool IsSharpSource(const IR::Inst* inst) {
-    return inst->GetOpcode() == IR::Opcode::GetUserData ||
-           inst->GetOpcode() == IR::Opcode::ReadConst ||
-           inst->GetOpcode() == IR::Opcode::ReadConstBuffer;
-}
-
 struct StridePatchResult {
     IR::Value vsharp_dw1;
     u32 dw1_mask;
@@ -274,44 +268,55 @@ SamplerPatchResult CheckClearAnisoRatioAndThresholdPattern(IR::Value value) {
     return {inst->Arg(0), true};
 }
 
-static bool IsUndef(const IR::Value& value) {
-    const IR::Inst* inst = value.TryInst();
-    return inst && inst->GetOpcode() == IR::Opcode::UndefU32;
-}
-
-static IR::Value ResolveSharpDword(IR::Value value, u32 depth = 0) {
+IR::Value ResolveSharpSource(IR::Value value) {
     // A sharp dword computed in VGPRs and broadcast with v_readfirstlane_b32 is still a
     // uniform sharp dword; look through the broadcast to the real producer.
-    while (auto* inst = value.TryInst()) {
-        if (inst->GetOpcode() != IR::Opcode::ReadFirstLane) {
-            break;
+    const auto skip_broadcast = [](IR::Value value) {
+        while (auto* inst = value.TryInst()) {
+            if (inst->GetOpcode() != IR::Opcode::ReadFirstLane) {
+                break;
+            }
+            value = inst->Arg(0);
         }
-        value = inst->Arg(0);
-    }
-    // A sharp loaded on only one control-flow path reaches its user through a phi whose
-    // other incoming values are undefined (e.g. Phi(UndefU32, ReadConst)). The resource is
-    // only meaningful on the defined path, so use that single defined producer.
-    IR::Inst* phi = value.TryInst();
-    if (!phi || phi->GetOpcode() != IR::Opcode::Phi || depth >= 4) {
+        return value;
+    };
+    value = skip_broadcast(value);
+    if (IR::Inst* inst = value.TryInst(); !inst || inst->GetOpcode() != IR::Opcode::Phi) {
         return value;
     }
-    IR::Value resolved{};
-    for (size_t i = 0; i < phi->NumArgs(); ++i) {
-        const IR::Value arg = phi->Arg(i);
-        if (IsUndef(arg) || arg.TryInst() == phi) {
-            continue;
-        }
-        const IR::Value source = ResolveSharpDword(arg, depth + 1);
-        if (source.TryInst() == phi) {
-            continue;
-        }
-        if (resolved.IsEmpty()) {
-            resolved = source;
-        } else if (!(resolved == source)) {
-            return value;
+    // A sharp loaded on only one control-flow path reaches its user through phis whose other
+    // incoming values are undefined or whatever the register held before. The resource is only
+    // meaningful on the path that loads it, so use that producer if there is just one.
+    boost::container::small_vector<IR::Inst*, 16> phis{value.Inst()};
+    IR::Value source{};
+    IR::Value other{};
+    bool has_many_others = false;
+    for (size_t i = 0; i < phis.size(); ++i) {
+        for (size_t arg_index = 0; arg_index < phis[i]->NumArgs(); ++arg_index) {
+            const IR::Value arg = skip_broadcast(phis[i]->Arg(arg_index));
+            IR::Inst* inst = arg.TryInst();
+            if (inst && inst->GetOpcode() == IR::Opcode::UndefU32) {
+                continue;
+            }
+            if (inst && inst->GetOpcode() == IR::Opcode::Phi) {
+                if (std::ranges::find(phis, inst) == phis.end()) {
+                    phis.push_back(inst);
+                }
+            } else if (inst && IsSharpSource(inst)) {
+                if (!source.IsEmpty() && source != arg) {
+                    return value;
+                }
+                source = arg;
+            } else {
+                has_many_others |= !other.IsEmpty() && other != arg;
+                other = arg;
+            }
         }
     }
-    return resolved.IsEmpty() ? value : resolved;
+    if (!source.IsEmpty()) {
+        return source;
+    }
+    return other.IsEmpty() || has_many_others ? value : other;
 }
 
 static void WarnUnknownSharpSource(const IR::Inst* source, size_t dword) {
@@ -365,7 +370,7 @@ void DiscoverBufferSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList
     // Gather V# dwords
     vsharp.num_dwords = handle->NumArgs();
     for (size_t i = 0; i < handle->NumArgs(); ++i) {
-        vsharp.dwords[i] = ResolveSharpDword(handle->Arg(i));
+        vsharp.dwords[i] = ResolveSharpSource(handle->Arg(i));
     }
 
     // Attempt to "see through" various V# access patterns and have binding reproduce them
@@ -398,11 +403,11 @@ void DiscoverImageSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList&
     // Gather T# dwords
     IR::Inst* tsharp_low = image_handle->Arg(0).Inst();
     for (size_t i = 0; i < tsharp_low->NumArgs(); ++i) {
-        tsharp.dwords[tsharp.num_dwords++] = ResolveSharpDword(tsharp_low->Arg(i));
+        tsharp.dwords[tsharp.num_dwords++] = ResolveSharpSource(tsharp_low->Arg(i));
     }
     if (auto tsharp_high = image_handle->Arg(1).TryInst()) {
         for (size_t i = 0; i < tsharp_high->NumArgs(); ++i) {
-            tsharp.dwords[tsharp.num_dwords++] = ResolveSharpDword(tsharp_high->Arg(i));
+            tsharp.dwords[tsharp.num_dwords++] = ResolveSharpSource(tsharp_high->Arg(i));
         }
     }
 
@@ -424,7 +429,7 @@ void DiscoverImageSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList&
     const IR::Inst* sampler = inst.Arg(1).Inst();
     auto& ssharp = resource.sharps[1];
     for (size_t i = 0; i < sampler->NumArgs(); ++i) {
-        ssharp.dwords[ssharp.num_dwords++] = ResolveSharpDword(sampler->Arg(i));
+        ssharp.dwords[ssharp.num_dwords++] = ResolveSharpSource(sampler->Arg(i));
     }
     if (auto [ssharp_dw0, tsharp_dw3, found] = CheckDisableAnisoLod0Pattern(ssharp.dwords[0]);
         found) {

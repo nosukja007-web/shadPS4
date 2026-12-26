@@ -33,6 +33,16 @@ struct ResourceDiscovery {
 };
 using ResourceDiscoveryList = boost::container::small_vector<ResourceDiscovery, 32>;
 
+inline bool IsSharpSource(const IR::Inst* inst) {
+    return inst->GetOpcode() == IR::Opcode::GetUserData ||
+           inst->GetOpcode() == IR::Opcode::ReadConst ||
+           inst->GetOpcode() == IR::Opcode::ReadConstBuffer;
+}
+
+/// Returns the constant memory read that produces a uniform value, looking through lane
+/// broadcasts and phis. Returns the value unchanged when there is no single producer.
+IR::Value ResolveSharpSource(IR::Value value);
+
 inline bool IsBufferAtomic(const IR::Inst& inst) {
     switch (inst.GetOpcode()) {
     case IR::Opcode::BufferAtomicIAdd32:

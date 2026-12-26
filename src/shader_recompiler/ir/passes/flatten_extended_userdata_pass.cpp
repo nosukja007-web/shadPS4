@@ -18,6 +18,7 @@
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/opcodes.h"
+#include "shader_recompiler/ir/passes/resource_pass.h"
 #include "shader_recompiler/ir/passes/srt.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/ir/reg.h"
@@ -513,7 +514,7 @@ static bool IsAllowedOffsetInstruction(const IR::Inst* inst) {
 static bool LoadOperand(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& pass_info,
                         const IR::Value& value) {
     if (value.IsImmediate()) {
-        const u32 bits = value.Type() == IR::Type::F32 ? std::bit_cast<u32>(value.F32())
+        const u32 bits = value.Type() == IR::Type::F32  ? std::bit_cast<u32>(value.F32())
                          : value.Type() == IR::Type::U1 ? static_cast<u32>(value.U1())
                                                         : value.U32();
         c.mov(reg, bits);
@@ -730,8 +731,8 @@ static bool EmitComputeOffsetFloat(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, Pa
     }
 }
 
-static bool EmitComputeOffsetSelect(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg,
-                                    PassInfo& pass_info, IR::Inst* inst) {
+static bool EmitComputeOffsetSelect(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& pass_info,
+                                    IR::Inst* inst) {
     ABORT_ON_FAILURE(ComputeCondition(c, reg, pass_info, inst->Arg(0)));
     c.push(reg.cvt64());
     POP_ABORT_ON_FAILURE(LoadOperand(c, reg, pass_info, inst->Arg(1)));
@@ -740,8 +741,8 @@ static bool EmitComputeOffsetSelect(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg,
         c.add(rsp, 16);
         return false;
     }
-    c.mov(ecx, dword[rsp]);          // true value
-    c.cmp(dword[rsp + 8], 0);        // condition
+    c.mov(ecx, dword[rsp]);   // true value
+    c.cmp(dword[rsp + 8], 0); // condition
     c.cmovne(reg, ecx);
     c.add(rsp, 16);
     return true;
@@ -1112,16 +1113,27 @@ void FlattenExtendedUserdataPass(IR::Program& program) {
             inst && inst->GetOpcode() == IR::Opcode::ReadFirstLane) {
             continue;
         }
-        ASSERT_MSG(IsReadConstSource(base->Arg(0)), "ReadConst base low not from constant memory");
-        ASSERT_MSG(IsReadConstSource(base->Arg(1)), "ReadConst base high not from constant memory");
+        const IR::Value base_lo = ResolveSharpSource(base->Arg(0));
+        const IR::Value base_hi = ResolveSharpSource(base->Arg(1));
+        if (!IsReadConstSource(base_lo) || !IsReadConstSource(base_hi)) {
+            // The pointer is only known on the GPU, leave the read unflattened.
+            LOG_WARNING(Render_Recompiler,
+                        "Shader {:#x} reads constant memory through an untracked pointer",
+                        program.info.pgm_hash);
+            continue;
+        }
 
-        IR::Inst* ptr_lo = base->Arg(0).Inst();
+        IR::Inst* ptr_lo = base_lo.Inst();
         ptr_lo = pass_info.DeduplicateInstruction(ptr_lo);
 
         auto ptr_uses_kv = pass_info.pointer_uses.try_emplace(ptr_lo, PassInfo::PtrUserList{});
         PassInfo::PtrUserList& user_list = ptr_uses_kv.first->second;
 
-        user_list[inst->Arg(1)] = inst;
+        const auto [user, is_new_user] = user_list.try_emplace(inst->Arg(1), inst);
+        if (!is_new_user) {
+            // Same read through a different phi of the pointer, share its flattened value.
+            pass_info.vn_to_inst[pass_info.gvn_table.GetValueNumber(inst)] = user->second;
+        }
 
         if (ptr_lo->GetOpcode() == IR::Opcode::GetUserData) {
             IR::ScalarReg ud_reg = ptr_lo->Arg(0).ScalarReg();
