@@ -1366,6 +1366,13 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         }
         pass_scale = std::max(pass_scale, texture_cache.GetImage(image_id).scale);
     }
+    const auto rebind_depth = [&] {
+        // The image may have been merged into another one while binding textures or other targets.
+        if (db_desc.image_id && texture_cache.GetImage(db_desc.image_id).binding.needs_rebind) {
+            db_desc.image_id = bound_images.emplace_back(texture_cache.FindImage(db_desc.desc));
+        }
+    };
+    rebind_depth();
     if (db_desc.image_id) {
         pass_scale = std::max(pass_scale, texture_cache.GetImage(db_desc.image_id).scale);
     }
@@ -1447,6 +1454,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         state.color_attachments[cb] = {};
     }
 
+    rebind_depth();
     if (auto image_id = db_desc.image_id; image_id) {
         auto& desc = db_desc.desc;
         const auto htile_address = regs.depth_htile_data_base.GetAddress();
@@ -1492,8 +1500,9 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                                              vk::AccessFlagBits2::eDepthStencilAttachmentRead,
                                          desc.view_info.range);
 
-        state.width = std::min<u32>(state.width, image.HostWidth());
-        state.height = std::min<u32>(state.height, image.HostHeight());
+        const u32 mip = desc.view_info.range.base.level;
+        state.width = std::min<u32>(state.width, image.HostWidth(mip));
+        state.height = std::min<u32>(state.height, image.HostHeight(mip));
         state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
         min_scale = std::min(min_scale, image.scale);
         max_scale = std::max(max_scale, image.scale);
