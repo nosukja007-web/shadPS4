@@ -467,10 +467,8 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     : window{window_}, liverpool{liverpool_},
       instance{window, EmulatorSettings.GetGpuId(), EmulatorSettings.IsVkValidationEnabled(),
                EmulatorSettings.IsVkCrashDiagnosticEnabled()},
-      draw_scheduler{instance, instance.GetGraphicsQueue()},
-      present_scheduler{instance, instance.GetPresentQueue()},
-      flip_scheduler{instance, instance.GetGraphicsQueue()}, swapchain{instance, window},
-      runtime{instance, draw_scheduler},
+      draw_scheduler{instance}, present_scheduler{instance}, flip_scheduler{instance},
+      swapchain{instance, window}, runtime{instance, draw_scheduler},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, liverpool)},
       texture_cache{rasterizer->GetTextureCache()} {
     const u32 num_images = swapchain.GetImageCount();
@@ -1085,14 +1083,11 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     scheduler.Flush(info);
 
     // Present to swapchain.
-    const bool presented = [&] {
-        std::scoped_lock lock{Scheduler::QueueMutex(instance, instance.GetPresentQueue())};
-        return swapchain.Present();
-    }();
-    if (!presented) {
-        // Recreation waits for the whole device to be idle.
-        std::scoped_lock lock{Scheduler::QueueMutex(instance, instance.GetGraphicsQueue())};
-        swapchain.Recreate(window.GetWidth(), window.GetHeight());
+    {
+        std::scoped_lock submit_lock{Scheduler::submit_mutex};
+        if (!swapchain.Present()) {
+            swapchain.Recreate(window.GetWidth(), window.GetHeight());
+        }
     }
 
     free_frame();

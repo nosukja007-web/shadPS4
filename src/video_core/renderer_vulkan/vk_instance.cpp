@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
-#include <cstdlib>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -442,16 +441,10 @@ bool Instance::CreateDevice() {
         return false;
     }
 
-    // Presentation waits for swapchain images and the compositor. Give it a queue of its own so
-    // that it doesn't hold back guest work, whose results the guest CPU may be waiting for.
-    // SHADPS4_PRESENT_QUEUE=0 shares the graphics queue.
-    const char* present_queue_env = std::getenv("SHADPS4_PRESENT_QUEUE");
-    const bool has_present_queue = family_properties[queue_family_index].queueCount > 1 &&
-                                   !(present_queue_env && present_queue_env[0] == '0');
-    static constexpr std::array queue_priorities = {1.0f, 1.0f};
+    static constexpr std::array queue_priorities = {1.0f};
     const vk::DeviceQueueCreateInfo queue_info = {
         .queueFamilyIndex = queue_family_index,
-        .queueCount = has_present_queue ? 2u : 1u,
+        .queueCount = static_cast<u32>(queue_priorities.size()),
         .pQueuePriorities = queue_priorities.data(),
     };
 
@@ -689,8 +682,7 @@ bool Instance::CreateDevice() {
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
 
     graphics_queue = device->getQueue(queue_family_index, 0);
-    present_queue = device->getQueue(queue_family_index, has_present_queue ? 1 : 0);
-    LOG_INFO(Render_Vulkan, "Separate present queue: {}", has_present_queue);
+    present_queue = device->getQueue(queue_family_index, 0);
 
     if (calibrated_timestamps) {
         const auto [time_domains_result, time_domains] =

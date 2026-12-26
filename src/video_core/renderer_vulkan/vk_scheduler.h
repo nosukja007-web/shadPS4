@@ -354,7 +354,7 @@ using SubmitFunc = Common::UniqueFunction<void, SubmitInfo&>;
 
 class Scheduler {
 public:
-    explicit Scheduler(const Instance& instance, vk::Queue queue);
+    explicit Scheduler(const Instance& instance);
     ~Scheduler();
 
     /// Sends the current execution context to the GPU
@@ -447,8 +447,7 @@ public:
         priority_pending_ops_cv.notify_one();
     }
 
-    /// Returns the mutex that guards access to a queue.
-    [[nodiscard]] static std::mutex& QueueMutex(const Instance& instance, vk::Queue queue);
+    static std::mutex submit_mutex;
 
     /// Diagnostic GPU profiler (env SHADPS4_GPU_PROF): timestamps around recorded commands,
     /// aggregated per label and logged once a second.
@@ -486,8 +485,6 @@ private:
 
 private:
     const Instance& instance;
-    vk::Queue queue;
-    std::mutex& queue_mutex;
     Semaphore work_semaphore;
     CommandPool command_pool;
     DynamicState dynamic_state;
