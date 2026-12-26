@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <unordered_map>
+#include <unordered_set>
 #include <queue>
 #include "shader_recompiler/ir/program.h"
 
@@ -21,11 +22,25 @@ static IR::Inst* SearchChain(IR::Inst* inst, u32 lane) {
 /// Maps an instruction to the value it holds in a single lane.
 using LaneMap = std::unordered_map<IR::Inst*, IR::Value>;
 
+/// Returns the previous register value if the instruction may be an indexed register write.
+/// Those are emitted as a select on every register that could be the target.
+static IR::Inst* GetIndexedWriteBase(IR::Inst* inst) {
+    if (inst->GetOpcode() != IR::Opcode::SelectU32 || inst->Arg(2).IsImmediate()) {
+        return nullptr;
+    }
+    return inst->Arg(2).Inst();
+}
+
 static bool HasWriteLane(IR::Inst* inst, u32 lane) {
-    // Breadth-first search over the phis that merge the register
-    boost::container::small_vector<IR::Inst*, 16> visited;
+    // Breadth-first search over the phis and indexed writes that merge the register
+    std::unordered_set<IR::Inst*> visited;
     std::queue<IR::Inst*> queue;
     queue.push(inst);
+    const auto enqueue = [&](IR::Inst* inst) {
+        if (visited.insert(inst).second) {
+            queue.push(inst);
+        }
+    };
 
     while (!queue.empty()) {
         IR::Inst* inst{queue.front()};
@@ -34,18 +49,16 @@ static bool HasWriteLane(IR::Inst* inst, u32 lane) {
         if (inst = SearchChain(inst, lane); inst->GetOpcode() == IR::Opcode::WriteLane) {
             return true;
         }
+        if (IR::Inst* const base = GetIndexedWriteBase(inst)) {
+            enqueue(base);
+            continue;
+        }
         if (inst->GetOpcode() != IR::Opcode::Phi) {
             continue;
         }
         for (size_t arg = inst->NumArgs(); arg--;) {
-            const auto arg_value{inst->Arg(arg)};
-            if (arg_value.IsImmediate()) {
-                continue;
-            }
-            IR::Inst* arg_inst{arg_value.Inst()};
-            if (std::ranges::find(visited, arg_inst) == visited.end()) {
-                visited.push_back(arg_inst);
-                queue.push(arg_inst);
+            if (const auto arg_value{inst->Arg(arg)}; !arg_value.IsImmediate()) {
+                enqueue(arg_value.Inst());
             }
         }
     }
@@ -90,6 +103,10 @@ static IR::Value GetRealValue(LaneMap& lane_map, IR::Inst* inst, u32 lane) {
     if (inst->GetOpcode() == IR::Opcode::UndefU32) {
         return IR::Value{inst};
     }
+    // An indexed write never targets a register that holds spilled scalars, look through it.
+    if (IR::Inst* const base = GetIndexedWriteBase(inst); base && HasWriteLane(base, lane)) {
+        return GetRealValue(lane_map, base, lane);
+    }
     // The register held a regular vector value on this path, read the lane where it is defined.
     const auto [it, is_new] = lane_map.try_emplace(inst);
     if (is_new) {
@@ -120,7 +137,7 @@ void ReadLaneEliminationPass(IR::Program& program) {
             // Check simple case of no control flow and phis
             if (prod = SearchChain(prod, lane); prod->GetOpcode() == IR::Opcode::WriteLane) {
                 replacement = prod->Arg(1);
-            } else if (prod->GetOpcode() == IR::Opcode::Phi && HasWriteLane(prod, lane)) {
+            } else if (HasWriteLane(prod, lane)) {
                 replacement = GetRealValue(lane_maps[lane], prod, lane);
             } else {
                 // The skipped writes are to other lanes, read the register from before them.
