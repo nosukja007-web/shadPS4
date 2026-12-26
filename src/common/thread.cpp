@@ -231,11 +231,14 @@ namespace {
 // Windows decides on its own whether a thread runs on a performance or an efficiency core.
 // The threads that pace the emulated console (GPU command processor, present/vblank, audio
 // output) and the game's own threads can end up on E-cores, which shows up as stutter and
-// uneven frame pacing. On hybrid CPUs we steer those threads to the P-cores with CPU sets
-// (a scheduling preference, not a hard affinity) and opt them out of power throttling (EcoQoS).
+// uneven frame pacing. On hybrid CPUs we steer the timing threads to the P-cores with CPU sets
+// and opt both groups out of power throttling (EcoQoS).
 //
-// SHADPS4_HYBRID_CPU environment variable: 0 = off, 1 = emulator timing threads only,
-// 2 = timing threads + game threads (default).
+// Game threads are not confined to the P-cores: some games run a worker per core that spins while
+// idle, and together they would keep the timing threads off the P-cores for whole time slices.
+//
+// SHADPS4_HYBRID_CPU environment variable: 0 = off, 1 = steer emulator timing threads (default),
+// 2 = steer timing threads and game threads.
 
 enum class HybridThreadClass {
     Timing,     // Paces the emulated console: must not be starved
@@ -261,7 +264,7 @@ HybridThreadClass ClassifyThread(std::string_view name) {
 }
 
 struct HybridCpuTopology {
-    int mode = 2;
+    int mode = 1;
     bool is_hybrid = false;
     std::vector<ULONG> performance_sets;
 
@@ -346,9 +349,7 @@ void ApplyHybridPlacement(std::string_view name) {
         return;
     }
     const auto cls = ClassifyThread(name);
-    const bool steer = cls == HybridThreadClass::Timing ||
-                       (cls == HybridThreadClass::Game && topology.mode >= 2);
-    if (!steer) {
+    if (cls == HybridThreadClass::Background) {
         return;
     }
 
@@ -359,6 +360,10 @@ void ApplyHybridPlacement(std::string_view name) {
     thread_state.StateMask = 0;
     SetThreadInformation(thread, ThreadPowerThrottling, &thread_state, sizeof(thread_state));
 
+    const bool steer = cls == HybridThreadClass::Timing || topology.mode >= 2;
+    if (!steer) {
+        return;
+    }
     if (!SetThreadSelectedCpuSets(thread, topology.performance_sets.data(),
                                   static_cast<ULONG>(topology.performance_sets.size()))) {
         LOG_WARNING(Common, "Failed to steer thread '{}' to P-cores: {}", name,
