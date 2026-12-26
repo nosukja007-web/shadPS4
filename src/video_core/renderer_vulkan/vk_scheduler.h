@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -352,8 +353,20 @@ struct DynamicState {
 using SessionFunc = Common::UniqueFunction<void>;
 using SubmitFunc = Common::UniqueFunction<void, SubmitInfo&>;
 
+/// Diagnostic counters (env SHADPS4_READBACK_TRACE) of work done since the last readback wait.
+struct WaitTrace {
+    static inline std::atomic<u32> image_allocs{};
+    static inline std::atomic<u32> image_frees{};
+    static inline std::atomic<u32> arena_allocs{};
+    static inline std::atomic<u32> submits{};
+    static inline std::atomic<u32> pipelines{};
+};
+
 class Scheduler {
 public:
+    /// Finish that logs where the time goes. Polls instead of blocking in the driver.
+    void FinishTraced(u64 bytes);
+
     explicit Scheduler(const Instance& instance);
     ~Scheduler();
 

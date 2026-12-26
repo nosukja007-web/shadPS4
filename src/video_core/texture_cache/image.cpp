@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <cstdlib>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include "common/assert.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -86,14 +91,69 @@ static vk::FormatFeatureFlags2 FormatFeatureFlags(const vk::ImageUsageFlags usag
     return feature_flags;
 }
 
-UniqueImage::~UniqueImage() {
-    if (image) {
-        vmaDestroyImage(allocator, image, allocation);
+/// Keeps freed images around so that render targets the guest places in the same memory over and
+/// over don't go through a device memory allocation each time. Enabled by SHADPS4_IMAGE_POOL=1.
+struct ImagePool {
+    struct Entry {
+        vk::ImageCreateInfo image_ci;
+        vk::Image image;
+        VmaAllocation allocation;
+        vk::DeviceSize size_bytes;
+    };
+    static constexpr vk::DeviceSize MaxBytes = 1_GB;
+
+    static bool Enabled() {
+        static const bool enabled = [] {
+            const char* env = std::getenv("SHADPS4_IMAGE_POOL");
+            return env && env[0] == '1';
+        }();
+        return enabled;
     }
+
+    void Put(VmaAllocator allocator, const Entry& entry) {
+        std::scoped_lock lk{mutex};
+        entries.push_back(entry);
+        total_bytes += entry.size_bytes;
+        while (total_bytes > MaxBytes) {
+            const Entry& oldest = entries.front();
+            total_bytes -= oldest.size_bytes;
+            vmaDestroyImage(allocator, oldest.image, oldest.allocation);
+            ++Vulkan::WaitTrace::image_frees;
+            entries.pop_front();
+        }
+    }
+
+    std::optional<Entry> Take(const vk::ImageCreateInfo& image_ci) {
+        std::scoped_lock lk{mutex};
+        const auto it = std::ranges::find(entries, image_ci, &Entry::image_ci);
+        if (it == entries.end()) {
+            return std::nullopt;
+        }
+        const Entry entry = *it;
+        total_bytes -= entry.size_bytes;
+        entries.erase(it);
+        return entry;
+    }
+
+    std::mutex mutex;
+    std::deque<Entry> entries;
+    vk::DeviceSize total_bytes{};
+};
+static ImagePool image_pool;
+
+UniqueImage::~UniqueImage() {
+    Destroy();
 }
 
 void UniqueImage::Destroy() {
     if (image) {
+        if (ImagePool::Enabled()) {
+            image_pool.Put(allocator, {image_ci, image, allocation, size_bytes});
+            image = vk::Image{};
+            allocation = {};
+            return;
+        }
+        ++Vulkan::WaitTrace::image_frees;
         vmaDestroyImage(allocator, image, allocation);
         image = vk::Image{};
         allocation = {};
@@ -103,6 +163,15 @@ void UniqueImage::Destroy() {
 void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     this->image_ci = image_ci;
     ASSERT(!image);
+    if (ImagePool::Enabled()) {
+        if (const auto entry = image_pool.Take(image_ci)) {
+            image = entry->image;
+            allocation = entry->allocation;
+            size_bytes = entry->size_bytes;
+            return;
+        }
+    }
+    ++Vulkan::WaitTrace::image_allocs;
     VmaAllocationCreateInfo alloc_ci = {
         .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
         .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,

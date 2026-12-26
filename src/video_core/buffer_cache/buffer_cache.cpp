@@ -326,13 +326,10 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         scheduler.DeferOperation(std::move(write_data));
     } else {
         static const bool trace = std::getenv("SHADPS4_READBACK_TRACE") != nullptr;
-        const auto t0 = std::chrono::steady_clock::now();
-        scheduler.Finish();
         if (trace) {
-            const double ms = std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - t0)
-                                  .count();
-            LOG_INFO(Render, "RBT finish {:.3f} ms bytes={:#x}", ms, total_size_bytes);
+            scheduler.FinishTraced(total_size_bytes);
+        } else {
+            scheduler.Finish();
         }
         write_data();
     }
@@ -659,6 +656,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         .allocationSize = resident_blocks << block_shift,
         .memoryTypeIndex = arena_memory_type_index,
     };
+    ++Vulkan::WaitTrace::arena_allocs;
     const auto device_memory = Vulkan::Check(instance.GetDevice().allocateMemory(alloc_info));
 
     boost::container::small_vector<vk::BufferCopy, 8> copies;

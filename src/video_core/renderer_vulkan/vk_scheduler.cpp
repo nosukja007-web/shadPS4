@@ -228,6 +228,39 @@ void Scheduler::Finish() {
     Wait(presubmit_tick);
 }
 
+void Scheduler::FinishTraced(u64 bytes) {
+    using Clock = std::chrono::steady_clock;
+    const auto ms = [](Clock::time_point from) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - from).count();
+    };
+    const auto query = [this] {
+        return instance.GetDevice().getSemaphoreCounterValue(work_semaphore.Handle()).value;
+    };
+    static const bool poll = std::getenv("SHADPS4_READBACK_POLL") != nullptr;
+    const u64 tick = CurrentTick();
+    const auto start = Clock::now();
+    const u64 pending = tick - 1 - std::min(query(), tick - 1);
+    SubmitInfo info{};
+    SubmitExecution(info);
+    const double submit_ms = ms(start);
+    double previous_ms = -1.0;
+    if (poll) {
+        for (u64 value = query(); value < tick; value = query()) {
+            if (previous_ms < 0.0 && value >= tick - 1) {
+                previous_ms = ms(start);
+            }
+            std::this_thread::yield();
+        }
+    }
+    Wait(tick);
+    LOG_INFO(Render,
+             "RBT finish {:.3f} ms bytes={:#x} submit={:.3f} previous={:.3f} pending={} submits={} "
+             "img_alloc={} img_free={} arena_alloc={} pipelines={}",
+             ms(start), bytes, submit_ms, previous_ms, pending, WaitTrace::submits.exchange(0),
+             WaitTrace::image_allocs.exchange(0), WaitTrace::image_frees.exchange(0),
+             WaitTrace::arena_allocs.exchange(0), WaitTrace::pipelines.exchange(0));
+}
+
 void Scheduler::Wait(u64 tick) {
     if (tick >= work_semaphore.CurrentTick()) {
         // Make sure we are not waiting for the current tick without signalling
@@ -297,6 +330,7 @@ void Scheduler::EndSession() {
 void Scheduler::SubmitExecution(SubmitInfo& info) {
     std::scoped_lock lk{submit_mutex};
     const u64 signal_value = work_semaphore.NextTick();
+    ++WaitTrace::submits;
 
 #if TRACY_GPU_ENABLED
     auto* profiler_ctx = instance.GetProfilerContext();
