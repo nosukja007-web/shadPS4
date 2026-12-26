@@ -92,6 +92,7 @@ public:
     void SyncGpuWrittenMemory(VAddr addr, u64 size);
     void MapMemory(VAddr addr, u64 size);
     void RegisterMemory(VAddr addr, u64 size);
+    void SetMemoryCpuCached(VAddr addr, u64 size, bool is_cached);
     void UnmapMemory(VAddr addr, u64 size);
 
     u64 Flush();

@@ -30,6 +30,7 @@ public:
           readbacks_mode{EmulatorSettings.GetReadbacksMode()} {
         cpu.Fill(true);
         gpu.Fill(false);
+        read_tracked.Fill(false);
     }
     explicit RegionManager() = default;
 
@@ -216,6 +217,18 @@ private:
             const u64 prev = gpu[index];
             const u64 next = Apply<gpu_op>(prev, mask);
             read_prot[index] = (next ^ prev) & mask;
+            if (readbacks_mode == GpuReadbacksMode::Relaxed) {
+                // Memory the guest maps as CPU cached is there for the CPU to read. Reads from
+                // write-combined memory are too slow for games to rely on, so don't track them.
+                if constexpr (gpu_op == StateOp::Set) {
+                    read_prot[index] &=
+                        tracker->GetCpuCachedMask(cpu_addr + index * BYTES_PER_WORD);
+                    read_tracked[index] |= read_prot[index];
+                } else {
+                    read_prot[index] &= read_tracked[index];
+                    read_tracked[index] &= ~read_prot[index];
+                }
+            }
             prot_word |= read_prot[index];
         }
         if (prot_word) {
@@ -309,7 +322,7 @@ private:
             } else if (state_op == StateOp::Clear) {
                 return PageOp::Track;
             }
-        } else if (type == Type::GPU && readbacks_mode == GpuReadbacksMode::Precise) {
+        } else if (type == Type::GPU && readbacks_mode != GpuReadbacksMode::Disabled) {
             if (state_op == StateOp::Set) {
                 return PageOp::Track;
             } else if (state_op == StateOp::Clear) {
@@ -334,6 +347,7 @@ private:
     u32 readbacks_mode;
     RegionBits cpu;
     RegionBits gpu;
+    RegionBits read_tracked; ///< Pages with a read watcher in relaxed mode
     LockType mutex;
 };
 

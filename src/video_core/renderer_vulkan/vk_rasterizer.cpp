@@ -1883,6 +1883,10 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
     page_manager.OnGpuMap(addr, size);
 }
 
+void Rasterizer::SetMemoryCpuCached(VAddr addr, u64 size, bool is_cached) {
+    page_manager.SetCpuCached(addr, size, is_cached);
+}
+
 void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     buffer_cache.InvalidateMemory(addr, size);
     texture_cache.UnmapMemory(addr, size);

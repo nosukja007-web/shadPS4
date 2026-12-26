@@ -445,7 +445,8 @@ struct SignalImpl : public PageManager::Impl {
     }
 };
 
-PageManager::PageManager(Vulkan::Rasterizer* rasterizer_) {
+PageManager::PageManager(Vulkan::Rasterizer* rasterizer_)
+    : cpu_cached((1ULL << ADDRESS_SPACE_BITS) / BYTES_PER_WORD) {
 #ifdef __linux__
     if (EmulatorSettings.IsUserfaultfdTracking()) {
         try {
@@ -469,6 +470,34 @@ void PageManager::OnGpuMap(VAddr address, size_t size) {
 
 void PageManager::OnGpuUnmap(VAddr address, size_t size) {
     impl->OnUnmap(address, size);
+}
+
+void PageManager::SetCpuCached(VAddr addr, u64 size, bool is_cached) {
+    const u64 max_page = cpu_cached.size() * GUEST_PAGES_PER_WORD;
+    const u64 end_page = std::min(Common::DivCeil(addr + size, 16_KB), max_page);
+    for (u64 page = addr / 16_KB; page < end_page; ++page) {
+        const u16 bit = 1U << (page % GUEST_PAGES_PER_WORD);
+        auto& word = cpu_cached[page / GUEST_PAGES_PER_WORD];
+        if (is_cached) {
+            word.fetch_or(bit, std::memory_order_relaxed);
+        } else {
+            word.fetch_and(~bit, std::memory_order_relaxed);
+        }
+    }
+}
+
+u64 PageManager::GetCpuCachedMask(VAddr addr) const {
+    const u64 index = addr / BYTES_PER_WORD;
+    if (index >= cpu_cached.size()) {
+        return 0;
+    }
+    // Widen the bit of each guest page to its four pages.
+    u64 mask = cpu_cached[index].load(std::memory_order_relaxed);
+    mask = (mask | (mask << 24)) & 0x000000FF000000FFULL;
+    mask = (mask | (mask << 12)) & 0x000F000F000F000FULL;
+    mask = (mask | (mask << 6)) & 0x0303030303030303ULL;
+    mask = (mask | (mask << 3)) & 0x1111111111111111ULL;
+    return mask * 0xF;
 }
 
 void PageManager::UpdatePageWatchers(VAddr addr, u64 size, PageOp write_op) const {

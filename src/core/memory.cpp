@@ -16,6 +16,10 @@
 
 namespace Core {
 
+static bool IsCpuCached(s32 memory_type) {
+    return memory_type == Libraries::Kernel::ORBIS_KERNEL_WB_ONION;
+}
+
 MemoryManager::MemoryManager() {
     LOG_INFO(Kernel_Vmm, "Virtual memory space initialized with regions:");
 
@@ -497,6 +501,7 @@ s32 MemoryManager::PoolCommit(VAddr virtual_addr, u64 size, MemoryProt prot, s32
         // Perform an address space mapping for each physical area
         void* out_addr = impl.Map(current_addr, size_to_map, new_dmem_area.base);
         rasterizer->RegisterMemory(current_addr, size_to_map);
+        rasterizer->SetMemoryCpuCached(current_addr, size_to_map, IsCpuCached(mtype));
 
         // Tracy memory tracking breaks from merging memory areas. Disabled for now.
         // TRACK_ALLOC(out_addr, size_to_map, "VMEM");
@@ -672,6 +677,7 @@ s32 MemoryManager::MapMemory(void** out_addr, VAddr virtual_addr, u64 size, Memo
             // Perform an address space mapping for each physical area
             void* out_addr = impl.Map(current_addr, size_to_map, new_fmem_area.base, is_exec);
             rasterizer->RegisterMemory(current_addr, size_to_map);
+            rasterizer->SetMemoryCpuCached(current_addr, size_to_map, true);
 
             // Tracy memory tracking breaks from merging memory areas. Disabled for now.
             // TRACK_ALLOC(out_addr, size_to_map, "VMEM");
@@ -706,6 +712,8 @@ s32 MemoryManager::MapMemory(void** out_addr, VAddr virtual_addr, u64 size, Memo
             const u64 offset_in_vma = current_phys_addr - phys_addr;
             new_vma.phys_areas[offset_in_vma] = dmem_handle->second;
             MergeAdjacent(new_vma.phys_areas, new_vma.phys_areas.find(offset_in_vma));
+            rasterizer->SetMemoryCpuCached(mapped_addr + offset_in_vma, size_in_dma,
+                                           IsCpuCached(new_dmem_area.memory_type));
 
             // Merge the new dmem_area with dmem_map
             MergeAdjacent(dmem_map, dmem_handle);
@@ -1384,6 +1392,8 @@ s32 MemoryManager::SetDirectMemoryType(VAddr addr, u64 size, s32 memory_type) {
                     CarvePhysArea(dmem_map, phys_handle->second.base, phys_handle->second.size);
                 auto& dmem_area = dmem_handle->second;
                 dmem_area.memory_type = memory_type;
+                rasterizer->SetMemoryCpuCached(vma_handle->second.base + phys_handle->first,
+                                               phys_handle->second.size, IsCpuCached(memory_type));
 
                 // Increment phys_handle
                 phys_handle++;
