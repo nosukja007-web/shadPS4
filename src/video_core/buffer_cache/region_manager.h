@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <mutex>
 #include <utility>
 
 #include "common/adaptive_mutex.h"
@@ -181,6 +182,25 @@ public:
             }
             return state[end_word] & end_mask;
         }
+    }
+
+    /// Stops or resumes trapping reads of a GPU modified page. Relaxed mode only.
+    bool SetReadTracking(u64 offset, bool enable) {
+        const u64 index = offset / BYTES_PER_WORD;
+        const u64 page = (offset / BYTES_PER_PAGE) % PAGES_PER_WORD;
+        const u64 mask = u64{1} << page;
+        std::scoped_lock lk{mutex};
+        const bool is_tracked = read_tracked[index] & mask;
+        if (is_tracked == enable || !(gpu[index] & mask)) {
+            return false;
+        }
+        const Bounds bounds{index, page, index, page};
+        RegionBits read_prot;
+        read_prot[index] = mask;
+        read_tracked[index] ^= mask;
+        tracker->UpdatePageWatchersForRegion(cpu_addr, bounds, read_prot, read_prot, PageOp::None,
+                                             enable ? PageOp::Track : PageOp::Untrack);
+        return true;
     }
 
     void Lock(const Bounds& bounds) noexcept {

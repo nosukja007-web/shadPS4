@@ -55,6 +55,17 @@ public:
         });
     }
 
+    /// Stops or resumes trapping CPU reads of a GPU modified page. Returns true if it changed.
+    bool SetReadTracking(VAddr page_addr, bool enable) noexcept {
+        if (readbacks_mode != GpuReadbacksMode::Relaxed) {
+            return false;
+        }
+        return IteratePages(page_addr, BYTES_PER_PAGE,
+                            [enable](RegionManager* manager, u64 offset, u64) {
+                                return manager->SetReadTracking(offset, enable);
+                            });
+    }
+
     /// Mark region as modified from the CPU
     void MarkRegionAsCpuModified(VAddr cpu_addr, u64 size) noexcept {
         IteratePages(cpu_addr, size, [](RegionManager* manager, u64 offset, u64 size) {

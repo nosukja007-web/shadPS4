@@ -105,6 +105,18 @@ public:
     void ReadMemory(VAddr device_addr, u64 size, bool is_write = false, bool async = false,
                     bool assume_locks = false);
 
+    /// Handles a command processor read fault on a page the GPU wrote elsewhere: lets the page be
+    /// read until the GPU writes it again or signals a fence. Returns false if the data at the
+    /// address itself has to be read back.
+    bool ReleaseUnwrittenPage(VAddr device_addr);
+
+    /// Traps reads of the released pages in the range again.
+    void RetrackReleasedPages(VAddr device_addr = 0, u64 size = ~0ULL);
+
+    /// Returns true if guest memory lacks data the GPU wrote to the range. Unlike
+    /// IsRegionGpuModified this is exact to the byte. Command processor thread only.
+    [[nodiscard]] bool HasUnreadGpuData(VAddr device_addr, u64 size) const;
+
     /// Starts copying, at a GPU fence, the GPU-written memory that the CPU has been reading
     /// after fences, and applies earlier copies that have finished. Command processor thread.
     /// Returns true if a copy was queued.
@@ -205,6 +217,8 @@ private:
     };
     /// Prefetch copies not yet written to guest memory, oldest first.
     std::deque<PendingPrefetch> pending_prefetches;
+    /// GPU modified pages whose reads are not trapped for now (see ReleaseUnwrittenPage).
+    std::vector<VAddr> released_pages;
 
     std::unique_ptr<FaultManager> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;

@@ -506,6 +506,7 @@ void Rasterizer::OnWriteData() {
 }
 
 void Rasterizer::OnFence() {
+    buffer_cache.RetrackReleasedPages();
     texture_cache.ProcessDownloadImages();
     // Fence values are still written right away: delaying them until the GPU caught up made
     // the game wait on the GPU at every fence and cost more than the readbacks it saved.
@@ -1809,7 +1810,7 @@ void Rasterizer::SyncShaderCode(VAddr code_addr) {
         return;
     }
     u64 size = ProbeSize;
-    if (!buffer_cache.IsRegionGpuModified(code_addr, ProbeSize)) {
+    if (!buffer_cache.HasUnreadGpuData(code_addr, ProbeSize)) {
         // The start is current; check the rest of the program as described by its header.
         const auto* code = reinterpret_cast<const u32*>(code_addr);
         if (code[0] != AmdGpu::TokenMovVccHi) {
@@ -1822,7 +1823,7 @@ void Rasterizer::SyncShaderCode(VAddr code_addr) {
         const auto* info = reinterpret_cast<const AmdGpu::BinaryInfo*>(code_addr + info_off);
         const u64 code_size = info->Valid() ? std::min<u64>(info->length, MaxCodeSize) : 0;
         size = std::max<u64>(code_size, info_off + sizeof(AmdGpu::BinaryInfo));
-        if (!IsMapped(code_addr, size) || !buffer_cache.IsRegionGpuModified(code_addr, size)) {
+        if (!IsMapped(code_addr, size) || !buffer_cache.HasUnreadGpuData(code_addr, size)) {
             return;
         }
     } else {
@@ -1844,6 +1845,9 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
     if (!IsMapped(addr, size)) {
         // Not GPU mapped memory, can skip invalidation logic entirely.
         return false;
+    }
+    if (assume_locks && buffer_cache.ReleaseUnwrittenPage(addr)) {
+        return true;
     }
     buffer_cache.ReadMemory(addr, size, false, false, assume_locks);
     return true;

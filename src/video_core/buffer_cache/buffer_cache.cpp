@@ -177,6 +177,41 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
     }
 }
 
+bool BufferCache::HasUnreadGpuData(VAddr device_addr, u64 size) const {
+    if (gpu_modified_ranges.Intersects(device_addr, size)) {
+        return true;
+    }
+    return std::ranges::any_of(pending_prefetches, [&](const PendingPrefetch& prefetch) {
+        return std::ranges::any_of(prefetch.islands, [&](const PrefetchIsland& island) {
+            return device_addr < island.addr + island.size && island.addr < device_addr + size;
+        });
+    });
+}
+
+bool BufferCache::ReleaseUnwrittenPage(VAddr device_addr) {
+    // Shader resource tables often share a page with the end of a buffer the GPU writes. Reading
+    // those must not wait for the GPU. The rest of a table is read without faulting again, so
+    // require that what follows is unwritten too.
+    constexpr u64 LookAhead = 256;
+    const VAddr page = PageManager::GetPageAddr(device_addr);
+    const u64 size = std::min(LookAhead, page + BYTES_PER_PAGE - device_addr);
+    if (HasUnreadGpuData(device_addr, size) || !memory_tracker->SetReadTracking(page, false)) {
+        return false;
+    }
+    released_pages.push_back(page);
+    return true;
+}
+
+void BufferCache::RetrackReleasedPages(VAddr device_addr, u64 size) {
+    std::erase_if(released_pages, [&](VAddr page) {
+        if (page + BYTES_PER_PAGE <= device_addr || page - std::min(page, device_addr) >= size) {
+            return false;
+        }
+        memory_tracker->SetReadTracking(page, true);
+        return true;
+    });
+}
+
 bool BufferCache::FenceReadbackEnabled() {
     // SHADPS4_FENCE_READBACK=0 turns fence-time readback prefetching off.
     static const bool enabled = [] {
@@ -318,6 +353,8 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         gpu_modified_ranges.Subtract(address, size);
     });
     if (total_size_bytes == 0) {
+        // Nothing is missing from guest memory, stop trapping accesses.
+        memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
         return;
     }
     const auto download =
@@ -404,6 +441,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     }
     if (is_written) {
         gpu_modified_ranges.Add(device_addr, size);
+        RetrackReleasedPages(device_addr, size);
     }
     return {arena, arena->Offset(device_addr)};
 }
@@ -536,6 +574,7 @@ void BufferCache::MarkRegionAsGpuModified(VAddr addr, size_t size) {
     texture_cache.MarkAsMaybeGpuDirty(addr, size);
     memory_tracker->MarkRegionAsGpuModified(addr, size);
     gpu_modified_ranges.Add(addr, size);
+    RetrackReleasedPages(addr, size);
 }
 
 void BufferCache::ReadEdgeImagePages(const Image& image) {
