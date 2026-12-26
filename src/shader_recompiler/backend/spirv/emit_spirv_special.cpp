@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <limits>
+
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/ir/debug_print.h"
@@ -16,6 +18,25 @@ void EmitPrologue(EmitContext& ctx) {
         ctx.DefineWorkgroupIndex();
     }
     ctx.DefineBufferProperties();
+}
+
+void DiscardUnrepresentablePosition(EmitContext& ctx) {
+    // Triangle setup multiplies pairs of coordinates, which overflows a float past 2^64. Games
+    // produce such positions from uninitialized matrices. All vertices then end up on one line
+    // and nothing should be drawn, but host clipping can turn the triangles into a cover of half
+    // the screen. A NaN position drops every primitive that uses the vertex.
+    const Id type{ctx.F32[4]};
+    const Id limit{ctx.Constant(ctx.F32[1], 0x1p64f)};
+    const Id nan{ctx.Constant(ctx.F32[1], std::numeric_limits<float>::quiet_NaN())};
+    const Id position{ctx.OpLoad(type, ctx.output_position)};
+    const Id out_of_range{
+        ctx.OpFUnordGreaterThan(ctx.U1[4], ctx.OpFAbs(type, position),
+                                ctx.ConstantComposite(type, limit, limit, limit, limit))};
+    const Id discard{ctx.OpAny(ctx.U1[1], out_of_range)};
+    const Id vector{
+        ctx.OpSelect(type, ctx.OpCompositeConstruct(ctx.U1[4], discard, discard, discard, discard),
+                     ctx.ConstantComposite(type, nan, nan, nan, nan), position)};
+    ctx.OpStore(ctx.output_position, vector);
 }
 
 void ConvertDepthMode(EmitContext& ctx) {
@@ -67,6 +88,9 @@ void ConvertPositionToClipSpace(EmitContext& ctx) {
 }
 
 void EmitEpilogue(EmitContext& ctx) {
+    if (ctx.hw_stage == HwStage::Vertex && ctx.info.stores.GetAny(IR::Attribute::Position0)) {
+        DiscardUnrepresentablePosition(ctx);
+    }
     if (ctx.hw_stage == HwStage::Vertex &&
         ctx.runtime_info.hw.vs.emulate_depth_negative_one_to_one) {
         ConvertDepthMode(ctx);
