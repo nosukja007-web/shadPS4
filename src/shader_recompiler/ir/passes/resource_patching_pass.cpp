@@ -853,7 +853,7 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
 
     // Load first address components as denoted in 8.2.4 VGPR Usage Sea Islands Series Instruction
     // Set Architecture
-    const IR::Value offset = [&] -> IR::Value {
+    IR::Value offset = [&] -> IR::Value {
         if (!inst_info.has_offset) {
             return IR::U32{};
         }
@@ -951,7 +951,7 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
     };
 
     // Now we can load body components as noted in Table 8.9 Image Opcodes with Sampler
-    const IR::Value coords = [&] -> IR::Value {
+    IR::Value coords = [&] -> IR::Value {
         switch (view_type) {
         case AmdGpu::ImageType::Color1D: // x
             addr_reg = addr_reg + 1;
@@ -978,6 +978,50 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
                         : inst_info.force_level0 ? ir.Imm32(0.0f)
                                                  : IR::F32{};
     const IR::F32 lod_clamp = inst_info.has_lod_clamp ? get_addr_reg(addr_reg++) : IR::F32{};
+
+    // Only gathers accept offsets computed at runtime, apply them to the coordinates otherwise.
+    const bool is_runtime_offset =
+        !offset.IsEmpty() && !offset.IsImmediate() && !offset.Inst()->AreAllArgsImmediates();
+    if (is_runtime_offset && explicit_lod && !inst_info.is_gather && !is_msaa &&
+        view_type != AmdGpu::ImageType::Cube) {
+        IR::U32 level = ir.Imm32(0U);
+        if (inst_info.has_lod) {
+            const auto query = ir.ImageQueryDimension(handle, level, ir.Imm1(true), inst_info);
+            const IR::U32 num_levels{ir.CompositeExtract(query, 3)};
+            level = ir.UMin(ir.ConvertFToU(32, ir.FPRoundEven(ir.FPMax(lod, ir.Imm32(0.0f)))),
+                            ir.ISub(num_levels, ir.Imm32(1U)));
+        }
+        const auto size = ir.ImageQueryDimension(handle, level, ir.Imm1(false), inst_info);
+        const auto apply = [&](const IR::Value& coord, const IR::Value& texels, u32 dim_idx) {
+            const auto dim = ir.ConvertUToF(32, 32, IR::U32{ir.CompositeExtract(size, dim_idx)});
+            return ir.FPAdd(IR::F32{coord}, ir.FPDiv(ir.ConvertSToF(32, 32, texels), dim));
+        };
+        const auto apply_comp = [&](u32 idx) -> IR::F32 {
+            return apply(ir.CompositeExtract(coords, idx), ir.CompositeExtract(offset, idx), idx);
+        };
+        switch (view_type) {
+        case AmdGpu::ImageType::Color1D:
+            coords = apply(coords, offset, 0);
+            break;
+        case AmdGpu::ImageType::Color1DArray:
+            coords = ir.CompositeConstruct(apply(ir.CompositeExtract(coords, 0), offset, 0),
+                                           ir.CompositeExtract(coords, 1));
+            break;
+        case AmdGpu::ImageType::Color2D:
+            coords = ir.CompositeConstruct(apply_comp(0), apply_comp(1));
+            break;
+        case AmdGpu::ImageType::Color2DArray:
+            coords =
+                ir.CompositeConstruct(apply_comp(0), apply_comp(1), ir.CompositeExtract(coords, 2));
+            break;
+        case AmdGpu::ImageType::Color3D:
+            coords = ir.CompositeConstruct(apply_comp(0), apply_comp(1), apply_comp(2));
+            break;
+        default:
+            UNREACHABLE();
+        }
+        offset = IR::U32{};
+    }
 
     auto texel = [&] -> IR::Value {
         if (is_msaa) {
