@@ -12,6 +12,10 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace Vulkan {
 
 std::mutex Scheduler::submit_mutex;
@@ -36,7 +40,28 @@ void Scheduler::ProfEnd(u32 query, u64 label, u8 kind) {
     prof_recs.push_back({query, kind, label});
 }
 
-void Scheduler::ProfDescribe(u64 tick, double total_ms) {
+/// Host clock in the units of the calibrated host time domain.
+static u64 HostTicks() {
+#ifdef _WIN32
+    LARGE_INTEGER ticks;
+    QueryPerformanceCounter(&ticks);
+    return static_cast<u64>(ticks.QuadPart);
+#else
+    return 0;
+#endif
+}
+
+static double HostTicksToMs(s64 ticks) {
+#ifdef _WIN32
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    return static_cast<double>(ticks) * 1000.0 / static_cast<double>(frequency.QuadPart);
+#else
+    return 0.0;
+#endif
+}
+
+void Scheduler::ProfDescribe(u64 tick, double total_ms, u64 submitted, u64 woken) {
     const auto batch = std::ranges::find(prof_batches, tick, &ProfBatch::tick);
     if (batch == prof_batches.end()) {
         return;
@@ -89,6 +114,24 @@ void Scheduler::ProfDescribe(u64 tick, double total_ms) {
              total_ms, session, total_ms - session, spans.size(), busy, ms(last_end, session_end),
              gap, gap_index, spans.empty() ? 0 : spans[gap_index].kind,
              spans.empty() ? 0 : spans[gap_index].label);
+    if (VULKAN_HPP_DEFAULT_DISPATCHER.vkGetCalibratedTimestampsEXT) {
+        const std::array<vk::CalibratedTimestampInfoEXT, 2> infos = {{
+            {.timeDomain = vk::TimeDomainEXT::eDevice},
+            {.timeDomain = vk::TimeDomainEXT::eQueryPerformanceCounter},
+        }};
+        std::array<u64, 2> now{};
+        u64 deviation{};
+        const auto res = instance.GetDevice().getCalibratedTimestampsEXT(
+            static_cast<u32>(infos.size()), infos.data(), now.data(), &deviation);
+        if (res == vk::Result::eSuccess) {
+            const auto host_ago = [&](u64 ticks) {
+                return HostTicksToMs(static_cast<s64>(now[1] - ticks));
+            };
+            LOG_INFO(Render, "RBT slow start_delay={:.3f} wake_delay={:.3f}",
+                     host_ago(submitted) - ms(session_begin, now[0]),
+                     ms(session_end, now[0]) - host_ago(woken));
+        }
+    }
     std::ranges::sort(spans, std::greater{}, [](const Span& s) { return s.end - s.begin; });
     for (std::size_t i = 0; i < std::min<std::size_t>(spans.size(), 3); ++i) {
         LOG_INFO(Render, "RBT slow   {:.3f} ms kind={} label={:#x}",
@@ -303,25 +346,33 @@ void Scheduler::FinishTraced(u64 bytes) {
     SubmitInfo info{};
     SubmitExecution(info);
     const double submit_ms = ms(start);
+    const u64 submitted = HostTicks();
     double previous_ms = -1.0;
+    double stall_ms = 0.0;
     if (poll) {
+        auto last = Clock::now();
         for (u64 value = query(); value < tick; value = query()) {
             if (previous_ms < 0.0 && value >= tick - 1) {
                 previous_ms = ms(start);
             }
             std::this_thread::yield();
+            // Long steps mean this thread lost its core.
+            stall_ms = std::max(stall_ms, ms(last));
+            last = Clock::now();
         }
     }
     Wait(tick);
+    const u64 woken = HostTicks();
     const double total_ms = ms(start);
     LOG_INFO(Render,
-             "RBT finish {:.3f} ms bytes={:#x} submit={:.3f} previous={:.3f} pending={} submits={} "
+             "RBT finish {:.3f} ms bytes={:#x} submit={:.3f} previous={:.3f} stall={:.3f} pending={} "
+             "submits={} "
              "img_alloc={} img_free={} arena_alloc={} pipelines={}",
-             total_ms, bytes, submit_ms, previous_ms, pending, WaitTrace::submits.exchange(0),
+             total_ms, bytes, submit_ms, previous_ms, stall_ms, pending, WaitTrace::submits.exchange(0),
              WaitTrace::image_allocs.exchange(0), WaitTrace::image_frees.exchange(0),
              WaitTrace::arena_allocs.exchange(0), WaitTrace::pipelines.exchange(0));
     if (gpu_prof && total_ms > 20.0) {
-        ProfDescribe(tick, total_ms - submit_ms);
+        ProfDescribe(tick, total_ms - submit_ms, submitted, woken);
     }
 }
 

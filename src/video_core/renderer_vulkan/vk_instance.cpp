@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
+#include <cstdlib>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -419,7 +420,9 @@ bool Instance::CreateDevice() {
                                  .reportAddressBinding &&
                              add_extension(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
     const bool calibrated_timestamps =
-        TRACY_GPU_ENABLED ? add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) : false;
+        TRACY_GPU_ENABLED || std::getenv("SHADPS4_GPU_PROF")
+            ? add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)
+            : false;
 
     const auto family_properties = physical_device.getQueueFamilyProperties();
     if (family_properties.empty()) {

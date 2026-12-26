@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <chrono>
+#include <cstdlib>
 #include <boost/preprocessor/stringize.hpp>
 
 #include "common/assert.h"
@@ -182,6 +183,9 @@ void Liverpool::SignalFenceWrite(void* address, u64 data, u32 num_bytes,
 
 void Liverpool::Process(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadPS4:GpuCommandProcessor");
+    if (std::getenv("SHADPS4_GPU_THREAD_CRITICAL")) {
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
+    }
     gpu_id = std::this_thread::get_id();
 #ifdef __linux__
     gpu_tid = gettid();
