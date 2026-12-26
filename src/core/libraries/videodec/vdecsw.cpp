@@ -13,6 +13,15 @@ namespace Libraries::Vdecsw {
 
 static constexpr u64 kMinimumMemorySize = 16_MB; ///> Fake minimum memory size for querying
 
+// Some titles carve the work memory out of fixed pools and assert that little is left over,
+// so these follow the sizes such titles provision for 720p and 1080p AVC decoding.
+static constexpr u64 kWorkMemoryAlignment = 64_KB;
+static constexpr u64 kCpuMemoryBaseSize = 25_MB + 256_KB;
+static constexpr u64 kCpuGpuMemoryBaseSize = 9_MB;
+static constexpr u64 kCpuMemoryFrames = 2;
+static constexpr u64 kGpuMemoryFrames = 8;
+static constexpr u64 kCpuGpuMemoryFrames = 6;
+
 static u64 ComputeFrameSizeBytes(s32 width, s32 height) {
     if (width <= 0 || height <= 0) {
         return 0;
@@ -132,9 +141,12 @@ sceVdecswQueryDecoderMemoryInfo(const OrbisVdecswDecoderConfigInfo* decoder_conf
     decoder_memory_info_out->gpu_memory = nullptr;
     decoder_memory_info_out->cpu_gpu_memory = nullptr;
 
-    decoder_memory_info_out->cpu_gpu_memory_size = kMinimumMemorySize;
-    decoder_memory_info_out->cpu_memory_size = kMinimumMemorySize;
-    decoder_memory_info_out->gpu_memory_size = kMinimumMemorySize;
+    decoder_memory_info_out->cpu_gpu_memory_size = Common::AlignUp(
+        kCpuGpuMemoryBaseSize + frame_size * kCpuGpuMemoryFrames, kWorkMemoryAlignment);
+    decoder_memory_info_out->cpu_memory_size =
+        Common::AlignUp(kCpuMemoryBaseSize + frame_size * kCpuMemoryFrames, kWorkMemoryAlignment);
+    decoder_memory_info_out->gpu_memory_size =
+        Common::AlignUp(frame_size * kGpuMemoryFrames, kWorkMemoryAlignment);
 
     decoder_memory_info_out->max_frame_buffer_size = max_frame_buffer;
     decoder_memory_info_out->frame_buffer_alignment = 0x100;
