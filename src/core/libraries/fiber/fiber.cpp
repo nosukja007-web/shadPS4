@@ -12,6 +12,7 @@
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/kernel/threads/thread_state.h"
 #include "core/libraries/libs.h"
+#include "core/memory.h"
 #include "core/tls.h"
 
 namespace Libraries::Fiber {
@@ -39,6 +40,21 @@ struct FiberStack {
 static std::mutex fiber_stacks_mutex;
 static std::map<VAddr, FiberStack> fiber_stacks;
 
+static bool IsGpuAccessible(VAddr addr, u64 size) {
+    auto* memory = Core::Memory::Instance();
+    const VAddr end = addr + size;
+    while (addr < end) {
+        void* vma_end{};
+        u32 prot{};
+        if (memory->QueryProtection(addr, nullptr, &vma_end, &prot) != ORBIS_OK ||
+            True(static_cast<Core::MemoryProt>(prot) & Core::MemoryProt::GpuReadWrite)) {
+            return true;
+        }
+        addr = reinterpret_cast<VAddr>(vma_end);
+    }
+    return false;
+}
+
 static void* AllocateStack(u64 size) {
     Kernel::PthreadAttr attr{.stacksize_attr = size};
     const int ret = Kernel::ThrState::Instance()->CreateStack(&attr);
@@ -58,7 +74,11 @@ static void* AcquireStack(void* addr_context, u64 size_context) {
 #ifdef _WIN32
     // Windows delivers a fault on the stack of the faulting thread, so a fiber cannot run on
     // game memory that the GPU caches may write protect. It gets a stack of its own instead.
+    // Memory the GPU cannot access is used in place, as games may derive addresses from rsp.
     const VAddr start = reinterpret_cast<VAddr>(addr_context);
+    if (!IsGpuAccessible(start, size_context)) {
+        return addr_context;
+    }
     std::scoped_lock lk{fiber_stacks_mutex};
     auto it = fiber_stacks.lower_bound(start);
     if (it != fiber_stacks.begin() && std::prev(it)->first + std::prev(it)->second.size > start) {
