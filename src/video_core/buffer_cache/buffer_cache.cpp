@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <limits>
 #include <ranges>
 #include <magic_enum/magic_enum.hpp>
 #include <xxhash.h>
@@ -146,9 +147,20 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
     // A write fault also needs the GPU results, since the CPU only replaces part of the page.
     const bool is_guest_fault = !assume_locks;
     const auto flush_request = [this, device_addr, size, is_write, async, is_guest_fault] {
+        // A prefetch may already hold all the GPU wrote to these pages. Then only that copy has to
+        // finish, not everything recorded since.
+        const VAddr page_start = PageManager::GetPageAddr(device_addr);
+        const VAddr page_end = PageManager::GetNextPageAddr(device_addr + size - 1);
+        ResolvePrefetchedReadbacks(PrefetchTick(page_start, page_end - page_start));
+        if (!memory_tracker->IsRegionGpuModified(device_addr, size)) {
+            if (is_write) {
+                memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+            }
+            return;
+        }
         // A prefetch may hold this window's data (no longer in gpu_modified_ranges) on its way
         // to guest memory: let it land before the pages are unprotected.
-        ResolvePrefetchedReadbacks(true);
+        ResolvePrefetchedReadbacks(std::numeric_limits<u64>::max());
         const u32 first_block = device_addr >> block_shift;
         const u32 last_block = (device_addr + size - 1) >> block_shift;
         const auto* arena = GetArena(first_block, last_block);
@@ -181,11 +193,45 @@ bool BufferCache::HasUnreadGpuData(VAddr device_addr, u64 size) const {
     if (gpu_modified_ranges.Intersects(device_addr, size)) {
         return true;
     }
-    return std::ranges::any_of(pending_prefetches, [&](const PendingPrefetch& prefetch) {
-        return std::ranges::any_of(prefetch.islands, [&](const PrefetchIsland& island) {
-            return device_addr < island.addr + island.size && island.addr < device_addr + size;
-        });
-    });
+    return PrefetchTick(device_addr, size) != 0;
+}
+
+u64 BufferCache::PrefetchTick(VAddr device_addr, u64 size) const {
+    for (const auto& prefetch : pending_prefetches | std::views::reverse) {
+        if (std::ranges::any_of(prefetch.islands, [&](const PrefetchIsland& island) {
+                return device_addr < island.addr + island.size && island.addr < device_addr + size;
+            })) {
+            return prefetch.tick;
+        }
+    }
+    return 0;
+}
+
+bool BufferCache::InlineWrite(VAddr device_addr, const void* data, u32 size) {
+    // With a CPU modified page the arena copy is stale and gets uploaded before its next use. A
+    // pending prefetch would overwrite the data in guest memory when it lands.
+    if (!IsRegionGpuModified(device_addr, size) || IsRegionCpuModified(device_addr, size) ||
+        PrefetchTick(device_addr, size) != 0) {
+        return false;
+    }
+    const auto* arena =
+        GetArena(device_addr >> block_shift, (device_addr + size - 1) >> block_shift);
+    if (!memory->TryWriteBacking(std::bit_cast<void*>(device_addr), data, size)) {
+        return false;
+    }
+    const vk::BufferCopy copy = {
+        .srcOffset = stream_buffer.Copy(data, size, 4),
+        .dstOffset = arena->Offset(device_addr),
+        .size = size,
+    };
+    runtime.CopyBuffer(&stream_buffer, arena, std::span{&copy, 1});
+    gpu_modified_ranges.Subtract(device_addr, size);
+    const VAddr page_start = PageManager::GetPageAddr(device_addr);
+    const u64 page_size = PageManager::GetNextPageAddr(device_addr + size - 1) - page_start;
+    if (!HasUnreadGpuData(page_start, page_size)) {
+        memory_tracker->UnmarkRegionAsGpuModified(page_start, page_size, false);
+    }
+    return true;
 }
 
 bool BufferCache::ReleaseUnwrittenPage(VAddr device_addr) {
@@ -230,7 +276,7 @@ bool BufferCache::PrefetchHotReadbacks() {
     // When the CPU then faults on them, only that copy has to be finished (usually it already
     // is), and copies that finish before the CPU gets there are applied at the next fence, so
     // the read does not fault at all.
-    ResolvePrefetchedReadbacks(false);
+    ResolvePrefetchedReadbacks(0);
     if (!has_hot_readbacks) {
         return false;
     }
@@ -287,11 +333,11 @@ bool BufferCache::PrefetchHotReadbacks() {
     return true;
 }
 
-void BufferCache::ResolvePrefetchedReadbacks(bool wait_all) {
+void BufferCache::ResolvePrefetchedReadbacks(u64 wait_tick) {
     // Command processor thread only, like everything that touches gpu_modified_ranges.
     while (!pending_prefetches.empty()) {
         auto& prefetch = pending_prefetches.front();
-        if (wait_all) {
+        if (prefetch.tick <= wait_tick) {
             scheduler.Wait(prefetch.tick);
         } else if (!scheduler.IsFree(prefetch.tick)) {
             break;

@@ -1800,6 +1800,15 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
     return true;
 }
 
+void Rasterizer::WriteMemory(void* address, const void* data, u32 size) {
+    const VAddr addr = std::bit_cast<VAddr>(address);
+    if (size != 0 && IsMapped(addr, size) && buffer_cache.InlineWrite(addr, data, size)) {
+        texture_cache.InvalidateMemory(addr, size);
+        return;
+    }
+    std::memcpy(address, data, size);
+}
+
 void Rasterizer::SyncShaderCode(VAddr code_addr) {
     // Some games (e.g. Horizon Zero Dawn) copy shader programs into place with the GPU (DMA).
     // Without precise readbacks guest memory still holds the old bytes, so the recompiler would

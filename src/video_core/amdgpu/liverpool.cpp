@@ -171,7 +171,11 @@ void Liverpool::SignalFenceWrite(void* address, u64 data, u32 num_bytes,
         if (tracked) {
             // A plain store goes through page tracking, so caches that hold this memory
             // (e.g. a shader reading the label) see the new value.
-            std::memcpy(address, &data, num_bytes);
+            if (rasterizer) {
+                rasterizer->WriteMemory(address, &data, num_bytes);
+            } else {
+                std::memcpy(address, &data, num_bytes);
+            }
         } else {
             ASSERT(Core::Memory::Instance()->TryWriteBacking(address, &data, num_bytes));
         }
@@ -888,8 +892,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     // never deferred, and no readback is prefetched here.
                     if (rasterizer) {
                         rasterizer->OnWriteData();
+                        rasterizer->WriteMemory(address, write_data->data, data_size);
+                    } else {
+                        std::memcpy(address, write_data->data, data_size);
                     }
-                    std::memcpy(address, write_data->data, data_size);
                 } else {
                     UNREACHABLE();
                 }
@@ -1299,8 +1305,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 // Ordered store, never deferred (see the graphics WRITE_DATA case).
                 if (rasterizer) {
                     rasterizer->OnWriteData();
+                    rasterizer->WriteMemory(write_data->Address<void*>(), write_data->data,
+                                            data_size);
+                } else {
+                    std::memcpy(write_data->Address<void*>(), write_data->data, data_size);
                 }
-                std::memcpy(write_data->Address<void*>(), write_data->data, data_size);
             } else {
                 UNREACHABLE();
             }

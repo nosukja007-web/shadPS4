@@ -105,6 +105,11 @@ public:
     void ReadMemory(VAddr device_addr, u64 size, bool is_write = false, bool async = false,
                     bool assume_locks = false);
 
+    /// Stores data written by a command packet both to guest memory and, in order with the
+    /// recorded commands, to the arena. Avoids reading back the GPU written page the data lands on.
+    /// Returns false if the page is not GPU modified or this is not possible.
+    bool InlineWrite(VAddr device_addr, const void* data, u32 size);
+
     /// Handles a command processor read fault on a page the GPU wrote elsewhere: lets the page be
     /// read until the GPU writes it again or signals a fence. Returns false if the data at the
     /// address itself has to be read back.
@@ -174,8 +179,11 @@ private:
     static bool FenceReadbackEnabled();
 
     /// Writes finished prefetch copies to guest memory and unprotects them, except the parts
-    /// the GPU wrote again since. With wait_all, waits for every pending copy first.
-    void ResolvePrefetchedReadbacks(bool wait_all);
+    /// the GPU wrote again since. Waits for the copies up to wait_tick first.
+    void ResolvePrefetchedReadbacks(u64 wait_tick);
+
+    /// Returns the tick of the last pending prefetch with data in the range, or 0.
+    u64 PrefetchTick(VAddr device_addr, u64 size) const;
 
     bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
                            bool is_texel_buffer);
