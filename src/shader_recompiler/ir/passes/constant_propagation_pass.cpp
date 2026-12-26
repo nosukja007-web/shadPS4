@@ -452,7 +452,12 @@ void ConstantPropagation(IR::Block& block, IR::Inst& inst) {
         FoldWhenAllImmediates(inst, [](s64 a, s64 b) { return a < b; });
         return;
     case IR::Opcode::ULessThan32:
-        FoldWhenAllImmediates(inst, [](u32 a, u32 b) { return a < b; });
+        if (FoldWhenAllImmediates(inst, [](u32 a, u32 b) { return a < b; })) {
+            return;
+        }
+        if (inst.Arg(1).IsImmediate() && inst.Arg(1).U32() == 0) {
+            inst.ReplaceUsesWithAndRemove(IR::Value{false});
+        }
         return;
     case IR::Opcode::ULessThan64:
         FoldWhenAllImmediates(inst, [](u64 a, u64 b) { return a < b; });

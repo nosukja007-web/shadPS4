@@ -212,6 +212,12 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
 void Translator::BUFFER_LOAD(u32 num_dwords, bool is_inst_typed, bool is_buffer_typed,
                              const GcnInst& inst, u32 scalar_width, bool is_signed) {
     const auto& mubuf = inst.control.mubuf;
+    if (mubuf.addr64) {
+        if (!is_inst_typed && !is_buffer_typed) {
+            return BUFFER_LOAD_ADDR64(num_dwords, inst, scalar_width, is_signed);
+        }
+        LOG_ERROR(Render_Recompiler, "Formatted buffer load with 64-bit address at {:#x}", pc);
+    }
     const IR::VectorReg vaddr{inst.src[0].code};
     const IR::ScalarReg sharp{inst.src[2].code * 4};
 
@@ -277,9 +283,46 @@ void Translator::BUFFER_LOAD(u32 num_dwords, bool is_inst_typed, bool is_buffer_
     }
 }
 
+void Translator::BUFFER_LOAD_ADDR64(u32 num_dwords, const GcnInst& inst, u32 scalar_width,
+                                    bool is_signed) {
+    const auto& mubuf = inst.control.mubuf;
+    const IR::VectorReg vaddr{inst.src[0].code};
+    const IR::VectorReg dst_reg{inst.src[1].code};
+    const IR::ScalarReg sharp{inst.src[2].code * 4};
+
+    // The address is a 64-bit pointer in VGPRs added to the 44-bit base address of the sharp.
+    const IR::U32 sharp_lo = ir.GetScalarReg(sharp);
+    const IR::U32 sharp_hi = ir.BitwiseAnd(ir.GetScalarReg(sharp + 1), ir.Imm32(0xfff));
+    const IR::U32 base_lo = ir.IAdd(ir.GetVectorReg(vaddr), sharp_lo);
+    const IR::U32 carry{
+        ir.Select(ir.ILessThan(base_lo, sharp_lo, false), ir.Imm32(1), ir.Imm32(0))};
+    const IR::U32 base_hi = ir.IAdd(ir.IAdd(ir.GetVectorReg(vaddr + 1), sharp_hi), carry);
+    const IR::U32 offset = ir.IAdd(GetSrc(inst.src[3]), ir.Imm32(u32(mubuf.offset)));
+
+    if (scalar_width == 32) {
+        const IR::Value base = ir.CompositeConstruct(base_lo, base_hi);
+        const IR::U32 dword_offset = ir.ShiftRightLogical(offset, ir.Imm32(2));
+        for (u32 i = 0; i < num_dwords; i++) {
+            ir.SetVectorReg(dst_reg + i, ir.ReadConst(base, ir.IAdd(dword_offset, ir.Imm32(i))));
+        }
+        return;
+    }
+
+    const IR::Value base = ir.CompositeConstruct(ir.BitwiseAnd(base_lo, ir.Imm32(~3U)), base_hi);
+    const IR::U32 byte_offset = ir.IAdd(ir.BitwiseAnd(base_lo, ir.Imm32(3)), offset);
+    const IR::U32 dword = ir.ReadConst(base, ir.ShiftRightLogical(byte_offset, ir.Imm32(2)));
+    const IR::U32 bit_offset =
+        ir.ShiftLeftLogical(ir.BitwiseAnd(byte_offset, ir.Imm32(3)), ir.Imm32(3));
+    ir.SetVectorReg(dst_reg,
+                    ir.BitFieldExtract(dword, bit_offset, ir.Imm32(scalar_width), is_signed));
+}
+
 void Translator::BUFFER_STORE(u32 num_dwords, bool is_inst_typed, bool is_buffer_typed,
                               const GcnInst& inst, u32 scalar_width) {
     const auto& mubuf = inst.control.mubuf;
+    if (mubuf.addr64) {
+        LOG_ERROR(Render_Recompiler, "Buffer store with 64-bit address at {:#x}", pc);
+    }
     const IR::VectorReg vaddr{inst.src[0].code};
     const IR::ScalarReg sharp{inst.src[2].code * 4};
 
@@ -348,6 +391,9 @@ void Translator::BUFFER_STORE(u32 num_dwords, bool is_inst_typed, bool is_buffer
 template <typename T>
 void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
     const auto& mubuf = inst.control.mubuf;
+    if (mubuf.addr64) {
+        LOG_ERROR(Render_Recompiler, "Buffer atomic with 64-bit address at {:#x}", pc);
+    }
     const IR::VectorReg vaddr{inst.src[0].code};
     const IR::VectorReg vdata{inst.src[1].code};
     const IR::ScalarReg srsrc{inst.src[2].code * 4};

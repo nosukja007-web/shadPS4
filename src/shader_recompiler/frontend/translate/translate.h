@@ -347,6 +347,7 @@ public:
     // MUBUF / MTBUF
     void BUFFER_LOAD(u32 num_dwords, bool is_inst_typed, bool is_buffer_typed, const GcnInst& inst,
                      u32 scalar_width = 32, bool is_signed = false);
+    void BUFFER_LOAD_ADDR64(u32 num_dwords, const GcnInst& inst, u32 scalar_width, bool is_signed);
     void BUFFER_STORE(u32 num_dwords, bool is_inst_typed, bool is_buffer_typed, const GcnInst& inst,
                       u32 scalar_width = 32);
     template <typename T = IR::U32>
