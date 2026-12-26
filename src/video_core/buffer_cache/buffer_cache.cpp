@@ -142,9 +142,9 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         LOG_INFO(Render, "RBT addr={:#x} size={:#x} write={} async={}", device_addr, size, is_write,
                  async);
     }
-    // A read fault from a guest thread: the CPU is consuming GPU results here.
-    const bool cpu_read_fault = !is_write && !assume_locks;
-    const auto flush_request = [this, device_addr, size, is_write, async, cpu_read_fault] {
+    // A write fault also needs the GPU results, since the CPU only replaces part of the page.
+    const bool is_guest_fault = !assume_locks;
+    const auto flush_request = [this, device_addr, size, is_write, async, is_guest_fault] {
         // A prefetch may hold this window's data (no longer in gpu_modified_ranges) on its way
         // to guest memory: let it land before the pages are unprotected.
         ResolvePrefetchedReadbacks(true);
@@ -161,7 +161,7 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         const VAddr window_end = std::min<VAddr>(
             std::max<VAddr>(window_start + WindowSize, device_addr + size), arena_end);
         DownloadMemory(arena, window_start, window_end - window_start, async);
-        if (cpu_read_fault && FenceReadbackEnabled()) {
+        if (is_guest_fault && FenceReadbackEnabled()) {
             hot_readback_ranges.Add(window_start, window_end - window_start);
             has_hot_readbacks = true;
         }
