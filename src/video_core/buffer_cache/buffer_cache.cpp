@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <ranges>
 #include <magic_enum/magic_enum.hpp>
 #include <xxhash.h>
 
@@ -261,16 +262,35 @@ void BufferCache::ResolvePrefetchedReadbacks(bool wait_all) {
             break;
         }
         prefetch.download.Invalidate();
+        // Protection covers whole pages. A page is released once nothing on it is missing from
+        // guest memory: neither newer GPU writes, nor data in copies that are still pending.
+        RangeSet landed_pages;
+        const auto for_pages = [](VAddr start, VAddr end, auto&& func) {
+            const VAddr page_start = Common::AlignDown(start, BYTES_PER_PAGE);
+            func(page_start, Common::AlignUp(end, BYTES_PER_PAGE) - page_start);
+        };
         for (const auto& island : prefetch.islands) {
             memory->TryWriteBacking(std::bit_cast<u8*>(island.addr),
                                     prefetch.download.mapped + island.dst_offset, island.size);
-            // Parts the GPU wrote again after the prefetch stay protected.
-            gpu_modified_ranges.ForEachNotInRange(island.addr, island.size,
-                                                  [&](VAddr start, u64 gap) {
-                                                      memory_tracker->UnmarkRegionAsGpuModified(
-                                                          start, gap, false);
-                                                  });
+            for_pages(island.addr, island.addr + island.size,
+                      [&](VAddr start, u64 size) { landed_pages.Add(start, size); });
         }
+        for (const auto& island : prefetch.islands) {
+            for_pages(island.addr, island.addr + island.size, [&](VAddr start, u64 size) {
+                gpu_modified_ranges.ForEachInRange(start, size, [&](VAddr lo, VAddr hi) {
+                    for_pages(lo, hi, [&](VAddr s, u64 n) { landed_pages.Subtract(s, n); });
+                });
+            });
+        }
+        for (const auto& later : pending_prefetches | std::views::drop(1)) {
+            for (const auto& island : later.islands) {
+                for_pages(island.addr, island.addr + island.size,
+                          [&](VAddr start, u64 size) { landed_pages.Subtract(start, size); });
+            }
+        }
+        landed_pages.ForEach([&](VAddr start, VAddr end) {
+            memory_tracker->UnmarkRegionAsGpuModified(start, end - start, false);
+        });
         staging_pool.FreeDeferred(prefetch.download);
         pending_prefetches.pop_front();
     }
