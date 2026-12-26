@@ -114,6 +114,9 @@ public:
     [[nodiscard]] T SharedAtomicDec(const U32& address, bool is_gds);
 
     [[nodiscard]] U32 ReadConst(const Value& base, const U32& offset);
+    /// Accesses guest memory at a 64-bit address, skipped (loads give 0) if in_bounds is false.
+    [[nodiscard]] U32 LoadGlobalU32(const U1& in_bounds, const Value& address);
+    void StoreGlobalU32(const U1& in_bounds, const Value& address, const U32& data);
     [[nodiscard]] U32 ReadConstBuffer(const Value& handle, const U32& index, BufferInstInfo info);
 
     [[nodiscard]] U8 LoadBufferU8(const Value& handle, const Value& address, BufferInstInfo info);

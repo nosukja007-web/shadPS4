@@ -40,6 +40,7 @@ enum class Qualifier : u8 {
  */
 struct InfoPersistent {
     BufferResourceList buffers;
+    DynamicBufferResourceList dynamic_buffers;
     ImageResourceList images;
     SamplerResourceList samplers;
     FMaskResourceList fmasks;
@@ -121,6 +122,7 @@ struct Info : InfoPersistent {
     bool uses_image_atomic_float_min_max{};
     bool uses_lane_id{};
     bool uses_shader_clock{};
+    bool uses_global_memory{};
     bool uses_group_quad{};
     bool uses_group_shuffle{};
     bool uses_group_ballot{};

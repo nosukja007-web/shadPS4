@@ -137,6 +137,8 @@ private:
 
     bool FilterDraw();
 
+    void BindDynamicBuffers(const Shader::Info& stage);
+
     void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                      Shader::PushData& push_data);
     void BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding);

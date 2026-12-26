@@ -1300,6 +1300,52 @@ Id EmitContext::DefineReadConst(bool dynamic) {
     return func;
 }
 
+Id EmitContext::DefineGlobalAccess(bool is_store) {
+    const Id result_type{is_store ? void_id : U32[1]};
+    const auto func_type{is_store ? TypeFunction(result_type, U1[1], U32[2], U32[1])
+                                  : TypeFunction(result_type, U1[1], U32[2])};
+    const auto func{OpFunction(result_type, spv::FunctionControlMask::MaskNone, func_type)};
+    const auto in_bounds{OpFunctionParameter(U1[1])};
+    const auto address{OpFunctionParameter(U32[2])};
+    const auto value{is_store ? OpFunctionParameter(U32[1]) : Id{}};
+    Name(func, is_store ? "store_global" : "load_global");
+    AddLabel();
+
+    const auto return_empty = [&] {
+        if (is_store) {
+            OpReturn();
+        } else {
+            OpReturnValue(u32_zero_value);
+        }
+    };
+    const auto skip_unless = [&](Id condition) {
+        const auto access_label{OpLabel()};
+        const auto merge_label{OpLabel()};
+        OpSelectionMerge(access_label, spv::SelectionControlMask::MaskNone);
+        OpBranchConditional(condition, access_label, merge_label);
+        AddLabel(merge_label);
+        return_empty();
+        AddLabel(access_label);
+    };
+
+    skip_unless(in_bounds);
+    const auto address_lo{OpUConvert(U64, OpCompositeExtract(U32[1], address, 0))};
+    const auto address_hi{OpUConvert(U64, OpCompositeExtract(U32[1], address, 1))};
+    const auto guest_address{
+        OpBitwiseOr(U64, address_lo, OpShiftLeftLogical(U64, address_hi, ConstU32(32U)))};
+    const auto host_address{OpFunctionCall(U64, get_bda_pointer, guest_address)};
+    skip_unless(OpINotEqual(U1[1], host_address, u64_zero_value));
+    const auto pointer{OpConvertUToPtr(physical_pointer_type_u32, host_address)};
+    if (is_store) {
+        OpStore(pointer, value, spv::MemoryAccessMask::Aligned, 4u);
+        OpReturn();
+    } else {
+        OpReturnValue(OpLoad(U32[1], pointer, spv::MemoryAccessMask::Aligned, 4u));
+    }
+    OpFunctionEnd();
+    return func;
+}
+
 void EmitContext::DefineFunctions() {
     if (info.uses_pack_10_11_11) {
         f32_to_uf11 = DefineFloat32ToUfloatM5(6, "f32_to_uf11");
@@ -1311,6 +1357,10 @@ void EmitContext::DefineFunctions() {
     }
     if (info.uses_dma) {
         get_bda_pointer = DefineGetBdaPointer();
+        if (info.uses_global_memory) {
+            load_global = DefineGlobalAccess(false);
+            store_global = DefineGlobalAccess(true);
+        }
     }
 
     if (True(info.readconst_types & Info::ReadConstType::Immediate)) {

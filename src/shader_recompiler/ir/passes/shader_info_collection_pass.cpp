@@ -199,6 +199,11 @@ void Visit(Info& info, const IR::Inst& inst) {
             info.uses_dma = true;
         }
         break;
+    case IR::Opcode::LoadGlobalU32:
+    case IR::Opcode::StoreGlobalU32:
+        info.uses_global_memory = true;
+        info.uses_dma = true;
+        break;
     case IR::Opcode::PackUfloat10_11_11:
         info.uses_pack_10_11_11 = true;
         break;

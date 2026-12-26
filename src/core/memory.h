@@ -250,6 +250,9 @@ public:
         return size_to_validate <= 0;
     }
 
+    /// Returns true if the whole range is backed by mapped memory.
+    bool IsRangeMapped(VAddr virtual_addr, u64 size);
+
     u64 ClampRangeSize(VAddr virtual_addr, u64 size);
 
     void SetPrtArea(u32 id, VAddr address, u64 size);

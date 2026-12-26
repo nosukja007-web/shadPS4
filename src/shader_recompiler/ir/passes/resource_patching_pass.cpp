@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <typeinfo>
 #include <limits>
+#include <numeric>
+#include <typeinfo>
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/ir_emitter.h"
@@ -219,9 +220,178 @@ SharpFetch<T> ConstructSharpFetch(const SharpReference& sharp) {
     return sharp_fetch;
 }
 
+/// Constant part and granularity of the variable part of an offset into a table.
+struct OffsetParts {
+    u32 constant;
+    u32 stride;
+};
+
+OffsetParts SplitOffset(const IR::Value& value) {
+    if (value.IsImmediate()) {
+        return {value.U32(), 0};
+    }
+    const IR::Inst* inst = value.Inst();
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::ReadFirstLane:
+        return SplitOffset(inst->Arg(0));
+    case IR::Opcode::IAdd32: {
+        const auto lhs = SplitOffset(inst->Arg(0));
+        const auto rhs = SplitOffset(inst->Arg(1));
+        return {lhs.constant + rhs.constant, std::gcd(lhs.stride, rhs.stride)};
+    }
+    case IR::Opcode::ShiftLeftLogical32:
+        if (inst->Arg(1).IsImmediate()) {
+            const auto [constant, stride] = SplitOffset(inst->Arg(0));
+            const u32 shift = inst->Arg(1).U32() & 31;
+            return {constant << shift, stride << shift};
+        }
+        break;
+    case IR::Opcode::ShiftRightLogical32:
+        if (inst->Arg(1).IsImmediate()) {
+            const auto [constant, stride] = SplitOffset(inst->Arg(0));
+            const u32 shift = inst->Arg(1).U32() & 31;
+            return {constant >> shift, std::max(stride >> shift, 1u)};
+        }
+        break;
+    case IR::Opcode::IMul32:
+        if (inst->Arg(1).IsImmediate()) {
+            const auto [constant, stride] = SplitOffset(inst->Arg(0));
+            return {constant * inst->Arg(1).U32(), stride * inst->Arg(1).U32()};
+        }
+        break;
+    default:
+        break;
+    }
+    return {0, 1};
+}
+
+/// Lowers accesses through a V# picked from a table with a GPU computed index. There is no way to
+/// know which buffer to bind, so read the V# in the shader and access guest memory with it.
+bool LowerDynamicBuffer(const ResourceDiscovery& resource, Info& info, const Profile& profile) {
+    IR::Inst& inst = *resource.user;
+    const auto& sharp = resource.sharps[0];
+    if (!profile.support_bda || sharp.post_op != SharpFetchPostOp::None) {
+        return false;
+    }
+
+    const auto opcode = inst.GetOpcode();
+    u32 num_dwords = 1;
+    bool is_store = false;
+    switch (opcode) {
+    case IR::Opcode::ReadConstBuffer:
+        break;
+    case IR::Opcode::LoadBufferU32:
+    case IR::Opcode::LoadBufferU32x2:
+    case IR::Opcode::LoadBufferU32x3:
+    case IR::Opcode::LoadBufferU32x4:
+        num_dwords = u32(opcode) - u32(IR::Opcode::LoadBufferU32) + 1;
+        break;
+    case IR::Opcode::StoreBufferU32:
+    case IR::Opcode::StoreBufferU32x2:
+    case IR::Opcode::StoreBufferU32x3:
+    case IR::Opcode::StoreBufferU32x4:
+        num_dwords = u32(opcode) - u32(IR::Opcode::StoreBufferU32) + 1;
+        is_store = true;
+        break;
+    default:
+        return false;
+    }
+
+    // All dwords must come from the same table and not have been flattened.
+    const IR::Inst* source = sharp.dwords[0].TryInst();
+    for (u32 i = 0; i < sharp.num_dwords; i++) {
+        const IR::Inst* dword = sharp.dwords[i].TryInst();
+        if (!dword || dword->GetOpcode() != IR::Opcode::ReadConst || dword->Flags<u32>() != 0 ||
+            dword->Arg(0) != source->Arg(0)) {
+            return false;
+        }
+    }
+
+    const IR::Inst* table = source->Arg(0).Inst();
+    const IR::Inst* table_lo = ResolveSharpSource(table->Arg(0)).TryInst();
+    const IR::Inst* table_hi = ResolveSharpSource(table->Arg(1)).TryInst();
+    if (table_lo && table_hi) {
+        const auto [offset, stride] = SplitOffset(source->Arg(1));
+        const DynamicBufferResource desc = {
+            .table_lo = SharpLocationFromSource(table_lo),
+            .table_hi = SharpLocationFromSource(table_hi),
+            .offset_dw = offset,
+            .stride_dw = std::max<u32>(stride, sizeof(AmdGpu::Buffer) / sizeof(u32)),
+            .is_written = is_store,
+        };
+        const auto it = std::ranges::find_if(info.dynamic_buffers, [&](const auto& existing) {
+            return existing.table_lo == desc.table_lo && existing.table_hi == desc.table_hi &&
+                   existing.offset_dw == desc.offset_dw && existing.stride_dw == desc.stride_dw;
+        });
+        if (it != info.dynamic_buffers.end()) {
+            it->is_written |= is_store;
+        } else if (desc.table_lo != UNKNOWN_LOCATION && desc.table_hi != UNKNOWN_LOCATION &&
+                   info.dynamic_buffers.size() < info.dynamic_buffers.capacity()) {
+            info.dynamic_buffers.push_back(desc);
+        }
+    }
+
+    const IR::Inst* handle = inst.Arg(0).Inst();
+    IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
+    const IR::U32 dword1{handle->Arg(1)};
+    const IR::U32 num_records{handle->Arg(2)};
+    const IR::U32 stride = ir.BitFieldExtract(dword1, ir.Imm32(16), ir.Imm32(14));
+    const IR::U1 is_raw = ir.IEqual(stride, ir.Imm32(0));
+
+    IR::U32 index = ir.Imm32(0);
+    IR::U32 offset;
+    IR::U32 num_bytes;
+    if (opcode == IR::Opcode::ReadConstBuffer) {
+        offset = ir.ShiftLeftLogical(IR::U32{inst.Arg(1)}, ir.Imm32(2));
+        num_bytes = IR::U32{ir.Select(is_raw, num_records, ir.IMul(num_records, stride))};
+    } else {
+        const auto inst_info = inst.Flags<IR::BufferInstInfo>();
+        offset = ir.IAdd(IR::GetBufferSOffsetArg(&inst),
+                         ir.Imm32(static_cast<u32>(inst_info.inst_offset)));
+        if (inst_info.voffset_enable) {
+            offset = ir.IAdd(offset, IR::GetBufferVOffsetArg(&inst));
+        }
+        if (inst_info.index_enable) {
+            index = IR::GetBufferIndexArg(&inst);
+        }
+    }
+
+    const IR::U32 buffer_offset = ir.IAdd(ir.IMul(index, stride), offset);
+    const IR::U32 base_lo{handle->Arg(0)};
+    const IR::U32 base_hi = ir.BitwiseAnd(dword1, ir.Imm32(0xfff));
+    boost::container::static_vector<IR::Value, 4> values;
+    for (u32 i = 0; i < num_dwords; i++) {
+        const IR::U32 dword_offset = ir.IAdd(buffer_offset, ir.Imm32(i * 4));
+        const IR::U1 in_bounds =
+            opcode == IR::Opcode::ReadConstBuffer
+                ? ir.ILessThan(dword_offset, num_bytes, false)
+                : ir.ILessThan(IR::U32{ir.Select(is_raw, dword_offset, index)}, num_records, false);
+        const IR::U32 address_lo = ir.IAdd(base_lo, dword_offset);
+        const IR::U32 carry{
+            ir.Select(ir.ILessThan(address_lo, base_lo, false), ir.Imm32(1), ir.Imm32(0))};
+        const IR::Value address = ir.CompositeConstruct(address_lo, ir.IAdd(base_hi, carry));
+        if (is_store) {
+            const IR::Value data = inst.Arg(IR::StoreBufferArgs::Data);
+            ir.StoreGlobalU32(in_bounds, address,
+                              IR::U32{num_dwords == 1 ? data : ir.CompositeExtract(data, i)});
+        } else {
+            values.push_back(ir.LoadGlobalU32(in_bounds, address));
+        }
+    }
+    if (is_store) {
+        inst.Invalidate();
+    } else {
+        inst.ReplaceUsesWith(num_dwords == 1 ? values[0] : ir.CompositeConstruct(values));
+    }
+    return true;
+}
+
 void PatchBufferSharp(const ResourceDiscovery& resource, Info& info, Descriptors& descriptors,
                       const Profile& profile) {
     IR::Inst& inst = *resource.user;
+    if (LowerDynamicBuffer(resource, info, profile)) {
+        return;
+    }
 
     const u32 buffer_binding = descriptors.Add(BufferResource{
         .sharp_fetch = ConstructSharpFetch<AmdGpu::Buffer>(resource.sharps[0]),

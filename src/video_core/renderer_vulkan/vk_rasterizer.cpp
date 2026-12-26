@@ -891,9 +891,72 @@ std::pair<const VideoCore::Buffer*, u64> Rasterizer::SnapshotBuffer(const VideoC
     return {snapshot_buffer.get(), dst_offset};
 }
 
+void Rasterizer::BindDynamicBuffers(const Shader::Info& stage) {
+    static constexpr u32 MaxTableEntries = 64;
+    static constexpr u64 MaxEntrySize = 64_MB;
+    for (const auto& desc : stage.dynamic_buffers) {
+        const VAddr table = desc.GetTableAddress(stage);
+        const u32 stride = desc.stride_dw * sizeof(u32);
+        std::optional<AmdGpu::Buffer> first;
+        u32 num_entries = 0;
+        for (; num_entries < MaxTableEntries; ++num_entries) {
+            const VAddr entry = table + u64{num_entries} * stride;
+            if (!memory->IsRangeMapped(entry, sizeof(AmdGpu::Buffer))) {
+                break;
+            }
+            AmdGpu::Buffer vsharp;
+            std::memcpy(&vsharp, reinterpret_cast<const void*>(entry), sizeof(vsharp));
+            if (vsharp.base_address == 0 && vsharp.num_records == 0) {
+                continue;
+            }
+            // The table has no known size. Its entries describe the same kind of buffer, so it
+            // ends where the data stops looking like the first one.
+            if (!vsharp.Valid() ||
+                (first && (vsharp.stride != first->stride ||
+                           vsharp.data_format != first->data_format ||
+                           vsharp.num_format != first->num_format))) {
+                break;
+            }
+            const u64 size = std::min<u64>(vsharp.GetSize(), MaxEntrySize);
+            if (size == 0) {
+                continue;
+            }
+            if (!memory->IsRangeMapped(vsharp.base_address, size)) {
+                break;
+            }
+            if (!first) {
+                first = vsharp;
+            }
+            auto flags = VideoCore::ObtainBufferFlags::IgnoreStreamBuffer;
+            vk::AccessFlags2 access = vk::AccessFlagBits2::eShaderRead;
+            if (desc.is_written) {
+                flags |= VideoCore::ObtainBufferFlags::IsWritten;
+                access |= vk::AccessFlagBits2::eShaderWrite;
+            }
+            const auto [buffer, offset] =
+                buffer_cache.ObtainBuffer(vsharp.base_address, size, flags);
+            needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
+            bound_buffers.emplace_back(buffer, offset, size, access);
+            if (desc.is_written) {
+                texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
+            }
+        }
+        if (num_entries != 0) {
+            const u32 size = num_entries * stride;
+            const auto [buffer, offset] = buffer_cache.ObtainBuffer(
+                table, size, VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
+            needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size);
+            bound_buffers.emplace_back(buffer, offset, size, vk::AccessFlagBits2::eShaderRead);
+        }
+    }
+}
+
 void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data) {
     const u64 alignment = instance.StorageMinAlignment();
+    if (stage.uses_dma) {
+        BindDynamicBuffers(stage);
+    }
     // Ranges this stage writes through buffer bindings. A read-only binding that overlaps one of
     // them at a different base is an overlapping move (e.g. Horizon Zero Dawn compacts its
     // texture pool with a compute "memmove" by a few KB). GCN runs such dispatches in order so
@@ -947,6 +1010,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             } else if (desc.buffer_type == Shader::BufferType::BdaPagetable) {
                 const auto* bda_buffer = buffer_cache.GetBdaPageTableBuffer();
                 buffer_infos.emplace_back(bda_buffer->Handle(), 0, bda_buffer->SizeBytes());
+                needs_barrier |= runtime.IsBufferAccessed(bda_buffer, 0, bda_buffer->SizeBytes());
             } else if (desc.buffer_type == Shader::BufferType::FaultBuffer) {
                 const auto* fault_buffer = buffer_cache.GetFaultBuffer();
                 buffer_infos.emplace_back(fault_buffer->Handle(), 0, fault_buffer->SizeBytes());

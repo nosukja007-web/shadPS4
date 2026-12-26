@@ -17,6 +17,10 @@ OPCODE(DebugPrint,                                          Void,           Stri
 OPCODE(ReadConst,                                           U32,            U32x2,          U32,                                                            )
 OPCODE(ReadConstBuffer,                                     U32,            Opaque,         U32,                                                            )
 
+// Global memory operations
+OPCODE(LoadGlobalU32,                                       U32,            U1,             U32x2,                                                          )
+OPCODE(StoreGlobalU32,                                      Void,           U1,             U32x2,           U32,                                           )
+
 // Barriers
 OPCODE(Barrier,                                             Void,                                                                                           )
 OPCODE(WorkgroupMemoryBarrier,                              Void,                                                                                           )

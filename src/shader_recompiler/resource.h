@@ -16,6 +16,7 @@ static constexpr u32 NUM_IMAGES = 64;
 static constexpr u32 NUM_BUFFERS = 56;
 static constexpr u32 NUM_SAMPLERS = 16;
 static constexpr u32 NUM_FMASKS = 8;
+static constexpr u32 NUM_DYNAMIC_BUFFERS = 8;
 
 using SharpLocation = u16;
 
@@ -118,6 +119,24 @@ struct BufferResource {
     }
 };
 using BufferResourceList = boost::container::static_vector<BufferResource, NUM_BUFFERS>;
+
+/// Table of V#s in guest memory indexed with a value only known on the GPU. The shader reads the
+/// V# and accesses guest memory by itself, the host makes the memory of all entries available.
+struct DynamicBufferResource {
+    SharpLocation table_lo;
+    SharpLocation table_hi;
+    u32 offset_dw;
+    u32 stride_dw;
+    bool is_written;
+
+    constexpr VAddr GetTableAddress(const auto& info) const noexcept {
+        const u64 lo = info.flattened_ud_buf[table_lo];
+        const u64 hi = info.flattened_ud_buf[table_hi] & 0xffff;
+        return ((hi << 32) | lo) + u64{offset_dw} * sizeof(u32);
+    }
+};
+using DynamicBufferResourceList =
+    boost::container::static_vector<DynamicBufferResource, NUM_DYNAMIC_BUFFERS>;
 
 enum class MipStorageFallbackMode : u16 {
     None,

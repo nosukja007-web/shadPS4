@@ -100,6 +100,20 @@ void MemoryManager::SetupMemoryRegions(u64 flexible_size, bool use_extended_mem1
              total_flexible_size, total_direct_size);
 }
 
+bool MemoryManager::IsRangeMapped(VAddr virtual_addr, u64 size) {
+    std::shared_lock lk{mutex};
+    if (!IsValidMapping(virtual_addr, size)) {
+        return false;
+    }
+    const VAddr end_addr = virtual_addr + size;
+    for (auto vma = FindVMA(virtual_addr); vma != vma_map.end() && vma->first < end_addr; ++vma) {
+        if (!vma->second.IsMapped()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 u64 MemoryManager::ClampRangeSize(VAddr virtual_addr, u64 size) {
     static constexpr u64 MinSizeToClamp = 1_GB;
     // Dont bother with clamping if the size is small so we dont pay a map lookup on every buffer.

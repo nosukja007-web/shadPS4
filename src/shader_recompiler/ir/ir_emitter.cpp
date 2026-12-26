@@ -428,6 +428,14 @@ U32 IREmitter::ReadConst(const Value& base, const U32& offset) {
     return Inst<U32>(Opcode::ReadConst, base, offset);
 }
 
+U32 IREmitter::LoadGlobalU32(const U1& in_bounds, const Value& address) {
+    return Inst<U32>(Opcode::LoadGlobalU32, in_bounds, address);
+}
+
+void IREmitter::StoreGlobalU32(const U1& in_bounds, const Value& address, const U32& data) {
+    Inst(Opcode::StoreGlobalU32, in_bounds, address, data);
+}
+
 U32 IREmitter::ReadConstBuffer(const Value& handle, const U32& index, BufferInstInfo info) {
     return Inst<U32>(Opcode::ReadConstBuffer, Flags{info}, handle, index);
 }

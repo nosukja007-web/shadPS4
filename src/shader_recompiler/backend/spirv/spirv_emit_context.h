@@ -392,6 +392,8 @@ public:
 
     Id read_const{};
     Id read_const_dynamic{};
+    Id load_global{};
+    Id store_global{};
 
 private:
     void DefineArithmeticTypes();
@@ -417,6 +419,8 @@ private:
     Id DefineGetBdaPointer();
 
     Id DefineReadConst(bool dynamic);
+
+    Id DefineGlobalAccess(bool is_store);
 
     Id GetBufferSize(u32 sharp_idx);
 };

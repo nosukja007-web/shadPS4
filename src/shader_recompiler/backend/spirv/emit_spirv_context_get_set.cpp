@@ -64,6 +64,20 @@ Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset) {
     }
 }
 
+Id EmitLoadGlobalU32(EmitContext& ctx, Id in_bounds, Id address) {
+    if (!ctx.info.uses_dma) {
+        return ctx.u32_zero_value;
+    }
+    return ctx.OpFunctionCall(ctx.U32[1], ctx.load_global, in_bounds, address);
+}
+
+void EmitStoreGlobalU32(EmitContext& ctx, Id in_bounds, Id address, Id value) {
+    if (!ctx.info.uses_dma) {
+        return;
+    }
+    ctx.OpFunctionCall(ctx.void_id, ctx.store_global, in_bounds, address, value);
+}
+
 Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
     const auto& buffer = ctx.buffers[handle];
     if (const Id offset = buffer.Offset(PointerSize::B32); Sirit::ValidId(offset)) {
