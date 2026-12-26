@@ -925,7 +925,12 @@ std::string PipelineCache::GetShaderName(Shader::HwStage stage, u64 hash,
 
 void PipelineCache::DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage,
                                size_t perm_idx, std::string_view ext) {
-    if (!EmulatorSettings.IsDumpShaders()) {
+    // SHADPS4_DUMP_SHADER=<hash> dumps a single shader without enabling the global setting.
+    static const u64 dump_hash = [] {
+        const char* env = std::getenv("SHADPS4_DUMP_SHADER");
+        return env ? std::strtoull(env, nullptr, 16) : 0;
+    }();
+    if (!EmulatorSettings.IsDumpShaders() && (dump_hash == 0 || dump_hash != hash)) {
         return;
     }
 
