@@ -14,7 +14,11 @@
 
 namespace Vulkan {
 
-std::mutex Scheduler::submit_mutex;
+std::mutex& Scheduler::QueueMutex(const Instance& instance, vk::Queue queue) {
+    static std::mutex graphics_mutex;
+    static std::mutex present_mutex;
+    return queue == instance.GetGraphicsQueue() ? graphics_mutex : present_mutex;
+}
 
 static constexpr u32 ProfPoolSize = 1u << 16;
 
@@ -106,8 +110,9 @@ void Scheduler::ProfCollect(bool wait) {
     prof_window_start = now;
 }
 
-Scheduler::Scheduler(const Instance& instance)
-    : instance{instance}, work_semaphore{instance}, command_pool{instance, &work_semaphore} {
+Scheduler::Scheduler(const Instance& instance, vk::Queue queue)
+    : instance{instance}, queue{queue}, queue_mutex{QueueMutex(instance, queue)},
+      work_semaphore{instance}, command_pool{instance, &work_semaphore} {
 #if TRACY_GPU_ENABLED
     profiler_scope = reinterpret_cast<tracy::VkCtxScope*>(std::malloc(sizeof(tracy::VkCtxScope)));
 #endif
@@ -295,7 +300,7 @@ void Scheduler::EndSession() {
 }
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
-    std::scoped_lock lk{submit_mutex};
+    std::scoped_lock lk{queue_mutex};
     const u64 signal_value = work_semaphore.NextTick();
 
 #if TRACY_GPU_ENABLED
@@ -348,8 +353,10 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         .pSignalSemaphores = info.signal_semas.data(),
     };
 
-    ImGui::Core::TextureManager::Submit();
-    auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
+    if (queue == instance.GetPresentQueue()) {
+        ImGui::Core::TextureManager::Submit();
+    }
+    auto submit_result = queue.submit(submit_info, info.fence);
     if (submit_result == vk::Result::eErrorDeviceLost) {
         instance.ReportDeviceFault();
     }
