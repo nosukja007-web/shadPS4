@@ -36,6 +36,66 @@ void Scheduler::ProfEnd(u32 query, u64 label, u8 kind) {
     prof_recs.push_back({query, kind, label});
 }
 
+void Scheduler::ProfDescribe(u64 tick, double total_ms) {
+    const auto batch = std::ranges::find(prof_batches, tick, &ProfBatch::tick);
+    if (batch == prof_batches.end()) {
+        return;
+    }
+    const double period = instance.GetPhysicalDevice().getProperties().limits.timestampPeriod;
+    struct Span {
+        u64 begin;
+        u64 end;
+        u8 kind;
+        u64 label;
+    };
+    std::vector<Span> spans;
+    u64 session_begin = 0;
+    u64 session_end = 0;
+    for (const auto& r : batch->recs) {
+        std::array<u64, 2> ts{};
+        const auto res = instance.GetDevice().getQueryPoolResults(
+            prof_pool, r.query, 2, sizeof(ts), ts.data(), sizeof(u64),
+            vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
+        if (res != vk::Result::eSuccess) {
+            continue;
+        }
+        if (r.kind == 3 && r.label == 0) {
+            session_begin = session_begin ? std::min(session_begin, ts[0]) : ts[0];
+            session_end = std::max(session_end, ts[1]);
+        } else {
+            spans.push_back({ts[0], ts[1], r.kind, r.label});
+        }
+    }
+    const auto ms = [period](u64 from, u64 to) {
+        return static_cast<double>(static_cast<s64>(to - from)) * period / 1e6;
+    };
+    std::ranges::sort(spans, {}, &Span::begin);
+    double busy = 0.0;
+    double gap = 0.0;
+    std::size_t gap_index = 0;
+    u64 last_end = session_begin;
+    for (std::size_t i = 0; i < spans.size(); ++i) {
+        busy += ms(spans[i].begin, spans[i].end);
+        if (spans[i].begin > last_end && ms(last_end, spans[i].begin) > gap) {
+            gap = ms(last_end, spans[i].begin);
+            gap_index = i;
+        }
+        last_end = std::max(last_end, spans[i].end);
+    }
+    const double session = ms(session_begin, session_end);
+    LOG_INFO(Render,
+             "RBT slow total={:.3f} gpu_session={:.3f} outside={:.3f} cmds={} busy={:.3f} "
+             "tail={:.3f} gap={:.3f} at {} before kind={} label={:#x}",
+             total_ms, session, total_ms - session, spans.size(), busy, ms(last_end, session_end),
+             gap, gap_index, spans.empty() ? 0 : spans[gap_index].kind,
+             spans.empty() ? 0 : spans[gap_index].label);
+    std::ranges::sort(spans, std::greater{}, [](const Span& s) { return s.end - s.begin; });
+    for (std::size_t i = 0; i < std::min<std::size_t>(spans.size(), 3); ++i) {
+        LOG_INFO(Render, "RBT slow   {:.3f} ms kind={} label={:#x}",
+                 ms(spans[i].begin, spans[i].end), spans[i].kind, spans[i].label);
+    }
+}
+
 void Scheduler::ProfCollect(bool wait) {
     const auto device = instance.GetDevice();
     const double period = instance.GetPhysicalDevice().getProperties().limits.timestampPeriod;
@@ -253,12 +313,16 @@ void Scheduler::FinishTraced(u64 bytes) {
         }
     }
     Wait(tick);
+    const double total_ms = ms(start);
     LOG_INFO(Render,
              "RBT finish {:.3f} ms bytes={:#x} submit={:.3f} previous={:.3f} pending={} submits={} "
              "img_alloc={} img_free={} arena_alloc={} pipelines={}",
-             ms(start), bytes, submit_ms, previous_ms, pending, WaitTrace::submits.exchange(0),
+             total_ms, bytes, submit_ms, previous_ms, pending, WaitTrace::submits.exchange(0),
              WaitTrace::image_allocs.exchange(0), WaitTrace::image_frees.exchange(0),
              WaitTrace::arena_allocs.exchange(0), WaitTrace::pipelines.exchange(0));
+    if (gpu_prof && total_ms > 20.0) {
+        ProfDescribe(tick, total_ms - submit_ms);
+    }
 }
 
 void Scheduler::Wait(u64 tick) {

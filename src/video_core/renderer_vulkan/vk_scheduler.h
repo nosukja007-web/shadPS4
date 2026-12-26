@@ -473,6 +473,8 @@ public:
 private:
     void EndSession();
     void ProfCollect(bool wait);
+    /// Logs how the GPU spent the time of a finished submission that took long.
+    void ProfDescribe(u64 tick, double total_ms);
     struct ProfRec {
         u32 query;
         u8 kind;
