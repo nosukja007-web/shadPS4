@@ -23,6 +23,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_transfer_queue.h"
 #include "video_core/texture_cache/texture_cache.h"
 
 #include <vk_mem_alloc.h>
@@ -32,6 +33,7 @@ namespace VideoCore {
 static constexpr size_t GDS_BUFFER_SIZE = 64_KB;
 static constexpr size_t NULL_INDEX_BUFFER_SIZE = 16;
 static constexpr size_t STREAM_BUFFER_SIZE = 128_MB;
+static constexpr size_t READBACK_BUFFER_SIZE = 4_MB;
 constexpr std::optional<u32> CmaskColorExpandedValue(u32 num_samples) {
     switch (num_samples) {
     case 1:
@@ -111,6 +113,11 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     bda_pagetable_buffer = std::make_unique<Buffer>(
         instance, 0, bda_pagetable_size, MemoryType::DeviceLocal, "BDA Page Table Buffer");
     runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bda_pagetable_size, 0u);
+    if (instance.HasTransferQueue()) {
+        transfer_queue = std::make_unique<Vulkan::TransferQueue>(instance);
+        readback_buffer = std::make_unique<Buffer>(instance, 0, READBACK_BUFFER_SIZE,
+                                                   MemoryType::HostCached, "Readback Buffer");
+    }
     if (!instance.IsMaintenance6Supported()) {
         null_index_buffer = std::make_unique<Buffer>(instance, 0, NULL_INDEX_BUFFER_SIZE,
                                                      MemoryType::DeviceLocal, "Null Index Buffer");
@@ -158,9 +165,6 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
             }
             return;
         }
-        // A prefetch may hold this window's data (no longer in gpu_modified_ranges) on its way
-        // to guest memory: let it land before the pages are unprotected.
-        ResolvePrefetchedReadbacks(std::numeric_limits<u64>::max());
         const u32 first_block = device_addr >> block_shift;
         const u32 last_block = (device_addr + size - 1) >> block_shift;
         const auto* arena = GetArena(first_block, last_block);
@@ -173,7 +177,12 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
             std::max<VAddr>(Common::AlignDown(device_addr, WindowSize), arena->cpu_addr);
         const VAddr window_end = std::min<VAddr>(
             std::max<VAddr>(window_start + WindowSize, device_addr + size), arena_end);
-        DownloadMemory(arena, window_start, window_end - window_start, async);
+        if (async || !DownloadPages(arena, page_start, page_end, window_start, window_end)) {
+            // A prefetch may hold this window's data (no longer in gpu_modified_ranges) on its way
+            // to guest memory: let it land before the pages are unprotected.
+            ResolvePrefetchedReadbacks(std::numeric_limits<u64>::max());
+            DownloadMemory(arena, window_start, window_end - window_start, async);
+        }
         if (is_guest_fault && FenceReadbackEnabled()) {
             hot_readback_ranges.Add(window_start, window_end - window_start);
             has_hot_readbacks = true;
@@ -267,6 +276,15 @@ bool BufferCache::FenceReadbackEnabled() {
     return enabled;
 }
 
+bool BufferCache::TransferReadbackEnabled() {
+    // SHADPS4_TRANSFER_READBACK=0 makes readbacks wait for all recorded commands.
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADPS4_TRANSFER_READBACK");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
+
 bool BufferCache::PrefetchHotReadbacks() {
     // Without this, every CPU read of GPU-written memory faults, hops to the command processor
     // and drains the whole GPU (Scheduler::Finish) before copying one window back.
@@ -336,45 +354,142 @@ bool BufferCache::PrefetchHotReadbacks() {
 void BufferCache::ResolvePrefetchedReadbacks(u64 wait_tick) {
     // Command processor thread only, like everything that touches gpu_modified_ranges.
     while (!pending_prefetches.empty()) {
-        auto& prefetch = pending_prefetches.front();
-        if (prefetch.tick <= wait_tick) {
-            scheduler.Wait(prefetch.tick);
-        } else if (!scheduler.IsFree(prefetch.tick)) {
+        if (pending_prefetches.front().tick <= wait_tick) {
+            scheduler.Wait(pending_prefetches.front().tick);
+        } else if (!scheduler.IsFree(pending_prefetches.front().tick)) {
             break;
         }
+        const auto prefetch = std::move(pending_prefetches.front());
+        pending_prefetches.pop_front();
         prefetch.download.Invalidate();
-        // Protection covers whole pages. A page is released once nothing on it is missing from
-        // guest memory: neither newer GPU writes, nor data in copies that are still pending.
-        RangeSet landed_pages;
-        const auto for_pages = [](VAddr start, VAddr end, auto&& func) {
-            const VAddr page_start = Common::AlignDown(start, BYTES_PER_PAGE);
-            func(page_start, Common::AlignUp(end, BYTES_PER_PAGE) - page_start);
-        };
+        LandIslands(prefetch.islands, prefetch.download.mapped);
+        staging_pool.FreeDeferred(prefetch.download);
+    }
+}
+
+void BufferCache::LandIslands(std::span<const PrefetchIsland> islands, const u8* data,
+                              RangeSet landed_pages) {
+    // Protection covers whole pages. A page is released once nothing on it is missing from
+    // guest memory: neither newer GPU writes, nor data in copies that are still pending.
+    const auto for_pages = [](VAddr start, VAddr end, auto&& func) {
+        const VAddr page_start = Common::AlignDown(start, BYTES_PER_PAGE);
+        func(page_start, Common::AlignUp(end, BYTES_PER_PAGE) - page_start);
+    };
+    for (const auto& island : islands) {
+        memory->TryWriteBacking(std::bit_cast<u8*>(island.addr), data + island.dst_offset,
+                                island.size);
+        for_pages(island.addr, island.addr + island.size,
+                  [&](VAddr start, u64 size) { landed_pages.Add(start, size); });
+    }
+    for (const auto& island : islands) {
+        for_pages(island.addr, island.addr + island.size, [&](VAddr start, u64 size) {
+            gpu_modified_ranges.ForEachInRange(start, size, [&](VAddr lo, VAddr hi) {
+                for_pages(lo, hi, [&](VAddr s, u64 n) { landed_pages.Subtract(s, n); });
+            });
+        });
+    }
+    for (const auto& prefetch : pending_prefetches) {
         for (const auto& island : prefetch.islands) {
-            memory->TryWriteBacking(std::bit_cast<u8*>(island.addr),
-                                    prefetch.download.mapped + island.dst_offset, island.size);
             for_pages(island.addr, island.addr + island.size,
-                      [&](VAddr start, u64 size) { landed_pages.Add(start, size); });
+                      [&](VAddr start, u64 size) { landed_pages.Subtract(start, size); });
         }
-        for (const auto& island : prefetch.islands) {
-            for_pages(island.addr, island.addr + island.size, [&](VAddr start, u64 size) {
-                gpu_modified_ranges.ForEachInRange(start, size, [&](VAddr lo, VAddr hi) {
-                    for_pages(lo, hi, [&](VAddr s, u64 n) { landed_pages.Subtract(s, n); });
-                });
+    }
+    landed_pages.ForEach([&](VAddr start, VAddr end) {
+        memory_tracker->UnmarkRegionAsGpuModified(start, end - start, false);
+    });
+}
+
+void BufferCache::TrackArenaWrite(VAddr device_addr, u64 size) {
+    if (!transfer_queue || size == 0) {
+        return;
+    }
+    const u64 tick = scheduler.CurrentTick();
+    if (arena_writes.empty() || arena_writes.back().tick != tick) {
+        while (!arena_writes.empty() && scheduler.IsFree(arena_writes.front().tick)) {
+            arena_writes.pop_front();
+        }
+        arena_writes.push_back({tick, RangeSet{}});
+    }
+    arena_writes.back().ranges.Add(device_addr, size);
+}
+
+u64 BufferCache::PendingWriteTick(VAddr device_addr, u64 size) {
+    for (const auto& writes : arena_writes | std::views::reverse) {
+        if (writes.ranges.Intersects(device_addr, size)) {
+            return scheduler.IsFree(writes.tick) ? 0 : writes.tick;
+        }
+    }
+    return 0;
+}
+
+bool BufferCache::DownloadPages(const Buffer* arena, VAddr page_start, VAddr page_end,
+                                VAddr window_start, VAddr window_end) {
+    // Finish() waits for everything recorded so far, but the CPU mostly reads what the GPU wrote
+    // long ago. The transfer queue can copy that while the graphics queue is busy.
+    // Arena binds are only waited for by the graphics queue.
+    if (!transfer_queue || !TransferReadbackEnabled() || !pending_binds.empty()) {
+        return false;
+    }
+
+    std::vector<PrefetchIsland> islands;
+    u64 total_size_bytes = 0;
+    const auto add_island = [&](VAddr start, u64 size) {
+        if (total_size_bytes + size > READBACK_BUFFER_SIZE) {
+            return false;
+        }
+        islands.push_back({arena, start, size, total_size_bytes});
+        total_size_bytes += Common::AlignUp(size, 64);
+        return true;
+    };
+
+    u64 wait_tick = 0;
+    bool fits = true;
+    gpu_modified_ranges.ForEachInRange(page_start, page_end - page_start,
+                                       [&](VAddr start, VAddr end) {
+                                           fits = fits && add_island(start, end - start);
+                                           wait_tick = std::max(
+                                               wait_tick, PendingWriteTick(start, end - start));
+                                       });
+    if (!fits) {
+        return false;
+    }
+    const auto add_finished = [&](VAddr start, VAddr end) {
+        if (PendingWriteTick(start, end - start) <= wait_tick &&
+            PrefetchTick(start, end - start) == 0) {
+            add_island(start, end - start);
+        }
+    };
+    if (!islands.empty()) {
+        gpu_modified_ranges.ForEachInRange(
+            window_start, page_start - std::min(window_start, page_start), add_finished);
+        gpu_modified_ranges.ForEachInRange(page_end, window_end - std::min(window_end, page_end),
+                                           add_finished);
+
+        boost::container::small_vector<vk::BufferCopy, 16> copies;
+        for (const auto& island : islands) {
+            copies.push_back(vk::BufferCopy{
+                .srcOffset = arena->Offset(island.addr),
+                .dstOffset = island.dst_offset,
+                .size = island.size,
             });
         }
-        for (const auto& later : pending_prefetches | std::views::drop(1)) {
-            for (const auto& island : later.islands) {
-                for_pages(island.addr, island.addr + island.size,
-                          [&](VAddr start, u64 size) { landed_pages.Subtract(start, size); });
-            }
+        if (wait_tick >= scheduler.CurrentTick()) {
+            scheduler.Flush();
         }
-        landed_pages.ForEach([&](VAddr start, VAddr end) {
-            memory_tracker->UnmarkRegionAsGpuModified(start, end - start, false);
-        });
-        staging_pool.FreeDeferred(prefetch.download);
-        pending_prefetches.pop_front();
+        // Waiting on the semaphore also makes the finished writes visible to the transfer queue.
+        const auto* work_semaphore = scheduler.GetWorkSemaphore();
+        transfer_queue->CopyBuffer(arena->Handle(), readback_buffer->Handle(), copies,
+                                   work_semaphore->Handle(),
+                                   std::max(wait_tick, work_semaphore->KnownGpuTick()));
+        readback_buffer->Invalidate(0, total_size_bytes);
+        for (const auto& island : islands) {
+            gpu_modified_ranges.Subtract(island.addr, island.size);
+        }
     }
+    RangeSet requested_pages;
+    requested_pages.Add(page_start, page_end - page_start);
+    LandIslands(islands, readback_buffer->mapped_data.data(), std::move(requested_pages));
+    return true;
 }
 
 void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size, bool async) {
@@ -487,6 +602,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     }
     if (is_written) {
         gpu_modified_ranges.Add(device_addr, size);
+        TrackArenaWrite(device_addr, size);
         RetrackReleasedPages(device_addr, size);
     }
     return {arena, arena->Offset(device_addr)};
@@ -561,6 +677,7 @@ bool BufferCache::SyncStaleImagesToArena(const Buffer* arena, VAddr device_addr,
         const u32 pq_337 = scheduler.ProfBegin();
         texture_cache.GetTileManager().TileImage(image, copies, arena, arena->Offset(image_addr));
         scheduler.ProfEnd(pq_337, 4000337, 3);
+        TrackArenaWrite(image_addr, image_size);
         synced = true;
         CpuProf::Count(23, "stale-sync images");
     }
@@ -620,6 +737,7 @@ void BufferCache::MarkRegionAsGpuModified(VAddr addr, size_t size) {
     texture_cache.MarkAsMaybeGpuDirty(addr, size);
     memory_tracker->MarkRegionAsGpuModified(addr, size);
     gpu_modified_ranges.Add(addr, size);
+    TrackArenaWrite(addr, size);
     RetrackReleasedPages(addr, size);
 }
 
@@ -838,6 +956,7 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
         if (meta->type == TextureCache::MetaType::HTile) {
             static constexpr u32 ZmaskUncompressed = 0xf;
             runtime.FillBuffer(arena, arena->Offset(device_addr), size, ZmaskUncompressed);
+            TrackArenaWrite(device_addr, size);
             return true;
         } else if (meta->type == TextureCache::MetaType::CMask) {
             const auto expanded_value = CmaskColorExpandedValue(meta->num_samples);
@@ -850,6 +969,7 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
                 return false;
             }
             runtime.FillBuffer(arena, arena->Offset(device_addr), size, *expanded_value);
+            TrackArenaWrite(device_addr, size);
             return true;
         } else {
             LOG_WARNING(Render_Vulkan, "Unhandled metadata type {}",
@@ -895,6 +1015,7 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     const u32 pq_644 = scheduler.ProfBegin();
     tile_manager.TileImage(image, buffer_copies, arena, arena_offset);
     scheduler.ProfEnd(pq_644, 4000644, 3);
+    TrackArenaWrite(device_addr, size);
     return true;
 }
 

@@ -707,6 +707,11 @@ void Rasterizer::ResetBindings(bool is_compute) {
         const auto dst_stage = is_compute ? vk::PipelineStageFlagBits2::eComputeShader
                                           : vk::PipelineStageFlagBits2::eAllGraphics;
         runtime.AccessBuffer(buffer, offset, size, dst_stage, src_access);
+        if (src_access & (vk::AccessFlagBits2::eShaderWrite |
+                          vk::AccessFlagBits2::eTransformFeedbackWriteEXT)) {
+            // Binding other resources may have submitted the commands recorded before this one.
+            buffer_cache.TrackArenaWrite(buffer->CpuAddr() + offset, size);
+        }
     }
     bound_images.clear();
     bound_buffers.clear();

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
 #include <numeric>
 
 #include "common/alignment.h"
@@ -150,6 +151,14 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
         .usage = SupportedUsage(instance, AllFlags),
         .sharingMode = vk::SharingMode::eExclusive,
     };
+    // Sparse buffers are read back on the transfer queue.
+    const std::array queue_families = {instance.GetGraphicsQueueFamilyIndex(),
+                                       instance.GetTransferQueueFamilyIndex()};
+    if (mem_type == MemoryType::Sparse && instance.HasTransferQueue()) {
+        buffer_ci.sharingMode = vk::SharingMode::eConcurrent;
+        buffer_ci.queueFamilyIndexCount = static_cast<u32>(queue_families.size());
+        buffer_ci.pQueueFamilyIndices = queue_families.data();
+    }
     VmaAllocationInfo alloc_info{};
     buffer.Create(buffer_ci, mem_type, &alloc_info);
 

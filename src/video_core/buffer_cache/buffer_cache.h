@@ -6,6 +6,7 @@
 #include <atomic>
 #include <deque>
 #include <mutex>
+#include <span>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 
@@ -33,6 +34,7 @@ struct SubmitInfo;
 class Runtime;
 class StagingBufferPool;
 struct StagingBufferRef;
+class TransferQueue;
 } // namespace Vulkan
 
 namespace VideoCore {
@@ -122,6 +124,9 @@ public:
     /// IsRegionGpuModified this is exact to the byte. Command processor thread only.
     [[nodiscard]] bool HasUnreadGpuData(VAddr device_addr, u64 size) const;
 
+    /// Records that the commands being recorded write the range of the arena.
+    void TrackArenaWrite(VAddr device_addr, u64 size);
+
     /// Starts copying, at a GPU fence, the GPU-written memory that the CPU has been reading
     /// after fences, and applies earlier copies that have finished. Command processor thread.
     /// Returns true if a copy was queued.
@@ -176,7 +181,27 @@ private:
 
     void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size, bool async);
 
+    /// Reads back the pages, and whatever else in the window the GPU is done with, waiting only
+    /// for the commands that wrote them. Returns false if this is not possible.
+    bool DownloadPages(const Buffer* arena, VAddr page_start, VAddr page_end, VAddr window_start,
+                       VAddr window_end);
+
+    /// Returns the tick of the last commands still running that write the range, or 0.
+    u64 PendingWriteTick(VAddr device_addr, u64 size);
+
     static bool FenceReadbackEnabled();
+    static bool TransferReadbackEnabled();
+
+    struct PrefetchIsland {
+        const Buffer* arena;
+        VAddr addr;
+        u64 size;
+        u64 dst_offset;
+    };
+
+    /// Writes downloaded data to guest memory and unprotects the pages it completes.
+    void LandIslands(std::span<const PrefetchIsland> islands, const u8* data,
+                     RangeSet landed_pages = RangeSet{});
 
     /// Writes finished prefetch copies to guest memory and unprotects them, except the parts
     /// the GPU wrote again since. Waits for the copies up to wait_tick first.
@@ -212,12 +237,6 @@ private:
     RangeSet hot_readback_ranges;
     bool has_hot_readbacks{};
     u64 hot_readback_fences{};
-    struct PrefetchIsland {
-        const Buffer* arena;
-        VAddr addr;
-        u64 size;
-        u64 dst_offset;
-    };
     struct PendingPrefetch {
         u64 tick{};
         Vulkan::StagingBufferRef download{};
@@ -225,6 +244,14 @@ private:
     };
     /// Prefetch copies not yet written to guest memory, oldest first.
     std::deque<PendingPrefetch> pending_prefetches;
+    struct ArenaWrites {
+        u64 tick;
+        RangeSet ranges;
+    };
+    /// Arena ranges written by commands that may not have finished, oldest first.
+    std::deque<ArenaWrites> arena_writes;
+    std::unique_ptr<Vulkan::TransferQueue> transfer_queue;
+    std::unique_ptr<Buffer> readback_buffer;
     /// GPU modified pages whose reads are not trapped for now (see ReleaseUnwrittenPage).
     std::vector<VAddr> released_pages;
 
