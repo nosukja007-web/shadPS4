@@ -363,6 +363,14 @@ bool BufferCache::PrefetchHotReadbacks() {
         return false;
     }
 
+    // Games signal thousands of fences per second. Every prefetch costs a submission, so batch
+    // the ones close together; reads that come before the batch are fetched on fault.
+    constexpr auto PrefetchInterval = std::chrono::microseconds{500};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_prefetch < PrefetchInterval) {
+        return false;
+    }
+
     // Bounds the copy done per fence; whatever is left is still fetched on fault.
     constexpr u64 MaxPrefetchBytes = 64_MB;
     PendingReadback prefetch;
@@ -383,6 +391,7 @@ bool BufferCache::PrefetchHotReadbacks() {
     if (prefetch.islands.empty()) {
         return false;
     }
+    last_prefetch = now;
 
     prefetch.download =
         staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached, 16, true);
@@ -919,12 +928,23 @@ void BufferCache::SynchronizeDmaBuffers() {
     memory_tracker->ForEachDirtyRegion([this](VAddr region) {
         const u64 first_block = region >> block_shift;
         const u64 end_block = (region + HIGHER_PAGE_SIZE) >> block_shift;
+        // Neighbouring blocks are usually resident too, only with different backing memory.
+        u64 start = first_block;
+        u64 end = first_block;
+        const auto synchronize = [&] {
+            if (start != end) {
+                SynchronizeMemory(address_space[region >> ARENA_PAGE_BITS], start << block_shift,
+                                  static_cast<u32>((end - start) << block_shift), false, false);
+            }
+        };
         resident_ranges.ForEachInRange(first_block, end_block, [&](const Backing& range) {
-            const u64 start = std::max(range.start, first_block);
-            const u64 end = std::min(range.end, end_block);
-            SynchronizeMemory(address_space[region >> ARENA_PAGE_BITS], start << block_shift,
-                              static_cast<u32>((end - start) << block_shift), false, false);
+            if (range.start > end) {
+                synchronize();
+                start = range.start;
+            }
+            end = std::min(range.end, end_block);
         });
+        synchronize();
     });
 }
 

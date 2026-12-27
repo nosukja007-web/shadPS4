@@ -290,6 +290,7 @@ private:
     std::vector<PendingReadback> pending_transfers;
     std::vector<ReadRequest*> pending_reads;
     std::chrono::steady_clock::time_point last_read_poll{};
+    std::chrono::steady_clock::time_point last_prefetch{};
     struct ArenaWrites {
         u64 tick;
         RangeSet ranges;
