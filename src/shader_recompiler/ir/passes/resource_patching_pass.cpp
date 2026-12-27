@@ -277,8 +277,18 @@ bool LowerDynamicBuffer(const ResourceDiscovery& resource, Info& info, const Pro
     const auto opcode = inst.GetOpcode();
     u32 num_dwords = 1;
     bool is_store = false;
+    bool is_formatted = false;
     switch (opcode) {
     case IR::Opcode::ReadConstBuffer:
+        break;
+    case IR::Opcode::LoadBufferFormatF32:
+    case IR::Opcode::StoreBufferFormatF32:
+        if (inst.Flags<IR::BufferInstInfo>().inst_data_fmt != AmdGpu::DataFormat::FormatInvalid) {
+            return false;
+        }
+        num_dwords = 4;
+        is_store = opcode == IR::Opcode::StoreBufferFormatF32;
+        is_formatted = true;
         break;
     case IR::Opcode::LoadBufferU32:
     case IR::Opcode::LoadBufferU32x2:
@@ -356,24 +366,71 @@ bool LowerDynamicBuffer(const ResourceDiscovery& resource, Info& info, const Pro
         }
     }
 
+    // The format is only known to the GPU too. Support the ones that need no conversion, others
+    // behave like an invalid format.
+    const auto swizzles = [&] {
+        std::array<IR::U32, 4> result;
+        for (u32 i = 0; is_formatted && i < num_dwords; i++) {
+            result[i] = ir.BitFieldExtract(IR::U32{handle->Arg(3)}, ir.Imm32(i * 3), ir.Imm32(3));
+        }
+        return result;
+    }();
+    const auto num_components = [&]() -> IR::U32 {
+        if (!is_formatted) {
+            return ir.Imm32(num_dwords);
+        }
+        const IR::U32 format =
+            ir.BitFieldExtract(IR::U32{handle->Arg(3)}, ir.Imm32(15), ir.Imm32(4));
+        IR::U32 result = ir.Imm32(0);
+        for (const auto data_format :
+             {AmdGpu::DataFormat::Format32, AmdGpu::DataFormat::Format32_32,
+              AmdGpu::DataFormat::Format32_32_32, AmdGpu::DataFormat::Format32_32_32_32}) {
+            result = IR::U32{ir.Select(ir.IEqual(format, ir.Imm32(u32(data_format))),
+                                       ir.Imm32(AmdGpu::NumComponents(data_format)), result)};
+        }
+        return result;
+    }();
+
     const IR::U32 buffer_offset = ir.IAdd(ir.IMul(index, stride), offset);
     const IR::U32 base_lo{handle->Arg(0)};
     const IR::U32 base_hi = ir.BitwiseAnd(dword1, ir.Imm32(0xfff));
     boost::container::static_vector<IR::Value, 4> values;
     for (u32 i = 0; i < num_dwords; i++) {
-        const IR::U32 dword_offset = ir.IAdd(buffer_offset, ir.Imm32(i * 4));
-        const IR::U1 in_bounds =
+        const IR::U32 component =
+            is_formatted && !is_store
+                ? IR::U32{ir.ISub(swizzles[i], ir.Imm32(u32(AmdGpu::CompSwizzle::Red)))}
+                : ir.Imm32(i);
+        const IR::U32 dword_offset =
+            ir.IAdd(buffer_offset, ir.ShiftLeftLogical(component, ir.Imm32(2)));
+        IR::U1 in_bounds =
             opcode == IR::Opcode::ReadConstBuffer
                 ? ir.ILessThan(dword_offset, num_bytes, false)
                 : ir.ILessThan(IR::U32{ir.Select(is_raw, dword_offset, index)}, num_records, false);
+        if (is_formatted) {
+            in_bounds = ir.LogicalAnd(in_bounds, ir.ILessThan(component, num_components, false));
+        }
         const IR::U32 address_lo = ir.IAdd(base_lo, dword_offset);
         const IR::U32 carry{
             ir.Select(ir.ILessThan(address_lo, base_lo, false), ir.Imm32(1), ir.Imm32(0))};
         const IR::Value address = ir.CompositeConstruct(address_lo, ir.IAdd(base_hi, carry));
-        if (is_store) {
+        if (is_store && is_formatted) {
+            const IR::Value data = inst.Arg(IR::StoreBufferArgs::Data);
+            const IR::U32 target = ir.Imm32(u32(AmdGpu::CompSwizzle::Red) + i);
+            IR::U32 value = ir.Imm32(0);
+            for (s32 j = 3; j >= 0; j--) {
+                const IR::F32 element{ir.CompositeExtract(data, static_cast<size_t>(j))};
+                value = IR::U32{
+                    ir.Select(ir.IEqual(swizzles[j], target), ir.BitCast<IR::U32>(element), value)};
+            }
+            ir.StoreGlobalU32(in_bounds, address, value);
+        } else if (is_store) {
             const IR::Value data = inst.Arg(IR::StoreBufferArgs::Data);
             ir.StoreGlobalU32(in_bounds, address,
                               IR::U32{num_dwords == 1 ? data : ir.CompositeExtract(data, i)});
+        } else if (is_formatted) {
+            const IR::F32 value = ir.BitCast<IR::F32>(ir.LoadGlobalU32(in_bounds, address));
+            const IR::U1 is_one = ir.IEqual(swizzles[i], ir.Imm32(u32(AmdGpu::CompSwizzle::One)));
+            values.push_back(ir.Select(is_one, ir.Imm32(1.0f), value));
         } else {
             values.push_back(ir.LoadGlobalU32(in_bounds, address));
         }
