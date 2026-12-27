@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <deque>
 #include <span>
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -23,15 +24,31 @@ public:
     TransferQueue& operator=(const TransferQueue&) = delete;
 
     /// Copies the regions once the timeline semaphore reaches the value, which must have been
-    /// submitted already, and waits for the copy to finish.
-    void CopyBuffer(vk::Buffer src, vk::Buffer dst, std::span<const vk::BufferCopy> copies,
-                    vk::Semaphore wait_semaphore, u64 wait_value);
+    /// submitted already. Returns the tick at which the copy has finished.
+    u64 CopyBuffer(vk::Buffer src, vk::Buffer dst, std::span<const vk::BufferCopy> copies,
+                   vk::Semaphore wait_semaphore, u64 wait_value);
+
+    [[nodiscard]] bool IsFree(u64 tick) {
+        if (!semaphore.IsFree(tick)) {
+            semaphore.Refresh();
+        }
+        return semaphore.IsFree(tick);
+    }
+
+    void Wait(u64 tick) {
+        semaphore.Wait(tick);
+    }
 
 private:
+    struct Commands {
+        vk::CommandBuffer cmdbuf;
+        u64 tick;
+    };
+
     const Instance& instance;
     Semaphore semaphore;
     vk::UniqueCommandPool command_pool;
-    vk::CommandBuffer cmdbuf;
+    std::deque<Commands> commands;
 };
 
 } // namespace Vulkan

@@ -33,7 +33,6 @@ namespace VideoCore {
 static constexpr size_t GDS_BUFFER_SIZE = 64_KB;
 static constexpr size_t NULL_INDEX_BUFFER_SIZE = 16;
 static constexpr size_t STREAM_BUFFER_SIZE = 128_MB;
-static constexpr size_t READBACK_BUFFER_SIZE = 4_MB;
 constexpr std::optional<u32> CmaskColorExpandedValue(u32 num_samples) {
     switch (num_samples) {
     case 1:
@@ -115,8 +114,6 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bda_pagetable_size, 0u);
     if (instance.HasTransferQueue()) {
         transfer_queue = std::make_unique<Vulkan::TransferQueue>(instance);
-        readback_buffer = std::make_unique<Buffer>(instance, 0, READBACK_BUFFER_SIZE,
-                                                   MemoryType::HostCached, "Readback Buffer");
     }
     if (!instance.IsMaintenance6Supported()) {
         null_index_buffer = std::make_unique<Buffer>(instance, 0, NULL_INDEX_BUFFER_SIZE,
@@ -151,61 +148,114 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         LOG_INFO(Render, "RBT addr={:#x} size={:#x} write={} async={}", device_addr, size, is_write,
                  async);
     }
-    // A write fault also needs the GPU results, since the CPU only replaces part of the page.
-    const bool is_guest_fault = !assume_locks;
-    const auto flush_request = [this, device_addr, size, is_write, async, is_guest_fault] {
-        // A prefetch may already hold all the GPU wrote to these pages. Then only that copy has to
-        // finish, not everything recorded since.
-        const VAddr page_start = PageManager::GetPageAddr(device_addr);
-        const VAddr page_end = PageManager::GetNextPageAddr(device_addr + size - 1);
-        ResolvePrefetchedReadbacks(PrefetchTick(page_start, page_end - page_start));
-        if (!memory_tracker->IsRegionGpuModified(device_addr, size)) {
-            if (is_write) {
-                memory_tracker->MarkRegionAsCpuModified(device_addr, size);
-            }
-            return;
+    if (assume_locks) {
+        ReadMemoryBlocking(device_addr, size, is_write, async);
+        return;
+    }
+    // The command processor starts the copy and keeps going until it has arrived.
+    ReadRequest request{.device_addr = device_addr, .size = size, .is_write = is_write};
+    liverpool->SendCommand([this, &request] {
+        if (AdvanceRead(request)) {
+            request.done.release();
+        } else {
+            pending_reads.push_back(&request);
         }
-        if (FenceReadbackEnabled()) {
-            MarkHotWriters(page_start, page_end);
-        }
-        const u32 first_block = device_addr >> block_shift;
-        const u32 last_block = (device_addr + size - 1) >> block_shift;
-        const auto* arena = GetArena(first_block, last_block);
+    });
+    request.done.acquire();
+}
 
-        // GPU-modified ranges come as many small scattered islands,
-        // so the download is widened to a window around the request
-        constexpr u64 WindowSize = 512_KB;
-        const VAddr arena_end = arena->cpu_addr + arena->size_bytes;
-        const VAddr window_start =
-            std::max<VAddr>(Common::AlignDown(device_addr, WindowSize), arena->cpu_addr);
-        const VAddr window_end = std::min<VAddr>(
-            std::max<VAddr>(window_start + WindowSize, device_addr + size), arena_end);
-        if (async || !DownloadPages(arena, page_start, page_end, window_start, window_end)) {
+void BufferCache::ProcessPendingReads() {
+    // Called between all packets, but querying the semaphores is not free.
+    constexpr auto PollInterval = std::chrono::microseconds{20};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_read_poll < PollInterval) {
+        return;
+    }
+    last_read_poll = now;
+    std::erase_if(pending_reads, [this](ReadRequest* request) {
+        if (!AdvanceRead(*request)) {
+            return false;
+        }
+        request->done.release();
+        return true;
+    });
+}
+
+bool BufferCache::AdvanceRead(ReadRequest& request) {
+    const auto [device_addr, size, is_write] =
+        std::tie(request.device_addr, request.size, request.is_write);
+    const VAddr page_start = PageManager::GetPageAddr(device_addr);
+    const u64 page_size = PageManager::GetNextPageAddr(device_addr + size - 1) - page_start;
+    // A prefetch may already hold all the GPU wrote to these pages. Then only that copy has to
+    // finish, not everything recorded since.
+    if (const u64 tick = PrefetchTick(page_start, page_size)) {
+        if (!scheduler.IsFree(tick)) {
+            return false;
+        }
+        ResolvePrefetchedReadbacks(tick);
+    }
+    if (IsTransferPending(page_start, page_size)) {
+        ResolveTransfers();
+        if (IsTransferPending(page_start, page_size)) {
+            return false;
+        }
+    }
+    if (memory_tracker->IsRegionGpuModified(device_addr, size)) {
+        // If the GPU wrote the pages again in the meantime, don't chase it.
+        if (!request.started && StartTransfer(device_addr, size)) {
+            request.started = true;
+            return AdvanceRead(request);
+        }
+        ReadMemoryBlocking(device_addr, size, is_write, false);
+        return true;
+    }
+    if (is_write) {
+        // A write fault also needs the GPU results, since the CPU only replaces part of the page.
+        memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+    }
+    return true;
+}
+
+void BufferCache::ReadMemoryBlocking(VAddr device_addr, u64 size, bool is_write, bool async) {
+    const VAddr page_start = PageManager::GetPageAddr(device_addr);
+    const u64 page_size = PageManager::GetNextPageAddr(device_addr + size - 1) - page_start;
+    ResolvePrefetchedReadbacks(PrefetchTick(page_start, page_size));
+    ResolveTransfers(page_start, page_size);
+    if (memory_tracker->IsRegionGpuModified(device_addr, size)) {
+        if (!async && StartTransfer(device_addr, size)) {
+            ResolveTransfers(page_start, page_size);
+        } else {
+            const u64 first_block = device_addr >> block_shift;
+            const u64 last_block = (device_addr + size - 1) >> block_shift;
+            const auto* arena = GetArena(first_block, last_block);
+            const auto [window_start, window_end] = ReadWindow(arena, device_addr, size);
             // A prefetch may hold this window's data (no longer in gpu_modified_ranges) on its way
             // to guest memory: let it land before the pages are unprotected.
             ResolvePrefetchedReadbacks(std::numeric_limits<u64>::max());
+            ResolveTransfers(window_start, window_end - window_start);
             DownloadMemory(arena, window_start, window_end - window_start, async);
         }
-        if (is_guest_fault && FenceReadbackEnabled()) {
-            hot_readback_ranges.Add(window_start, window_end - window_start);
-            has_hot_readbacks = true;
-        }
-        if (is_write) {
-            memory_tracker->MarkRegionAsCpuModified(device_addr, size);
-        }
-    };
-    if (assume_locks) {
-        flush_request();
-    } else {
-        liverpool->SendCommand<true>(std::move(flush_request));
     }
+    if (is_write) {
+        memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+    }
+}
+
+std::pair<VAddr, VAddr> BufferCache::ReadWindow(const Buffer* arena, VAddr device_addr,
+                                                u64 size) const {
+    constexpr u64 WindowSize = 512_KB;
+    const VAddr arena_end = arena->cpu_addr + arena->size_bytes;
+    const VAddr start =
+        std::max<VAddr>(Common::AlignDown(device_addr, WindowSize), arena->cpu_addr);
+    return {start, std::min<VAddr>(std::max<VAddr>(start + WindowSize, device_addr + size),
+                                   arena_end)};
 }
 
 bool BufferCache::HasUnreadGpuData(VAddr device_addr, u64 size) const {
     if (gpu_modified_ranges.Intersects(device_addr, size)) {
         return true;
     }
-    return PrefetchTick(device_addr, size) != 0;
+    return PrefetchTick(device_addr, size) != 0 || IsTransferPending(device_addr, size);
 }
 
 u64 BufferCache::PrefetchTick(VAddr device_addr, u64 size) const {
@@ -223,7 +273,7 @@ bool BufferCache::InlineWrite(VAddr device_addr, const void* data, u32 size) {
     // With a CPU modified page the arena copy is stale and gets uploaded before its next use. A
     // pending prefetch would overwrite the data in guest memory when it lands.
     if (!IsRegionGpuModified(device_addr, size) || IsRegionCpuModified(device_addr, size) ||
-        PrefetchTick(device_addr, size) != 0) {
+        PrefetchTick(device_addr, size) != 0 || IsTransferPending(device_addr, size)) {
         return false;
     }
     const auto* arena =
@@ -298,10 +348,11 @@ bool BufferCache::PrefetchHotReadbacks() {
     // is), and copies that finish before the CPU gets there are applied at the next fence, so
     // the read does not fault at all.
     ResolvePrefetchedReadbacks(0);
+    ResolveTransfers();
     if (!has_hot_readbacks) {
         return false;
     }
-    constexpr u64 HotReadbackLifetime = 4096;
+    constexpr u64 HotReadbackLifetime = 65536;
     if (++hot_readback_fences >= HotReadbackLifetime) {
         hot_readback_fences = 0;
         hot_readback_ranges.Clear();
@@ -314,16 +365,14 @@ bool BufferCache::PrefetchHotReadbacks() {
 
     // Bounds the copy done per fence; whatever is left is still fetched on fault.
     constexpr u64 MaxPrefetchBytes = 64_MB;
-    PendingPrefetch prefetch;
+    PendingReadback prefetch;
     u64 total_size_bytes = 0;
-    RangeSet hot_ranges = std::exchange(hot_writes, RangeSet{});
-    hot_readback_ranges.ForEach(
-        [&](VAddr start, VAddr end) { hot_ranges.Add(start, end - start); });
-    hot_ranges.ForEach([&](VAddr hot_start, VAddr hot_end) {
+    std::exchange(hot_writes, RangeSet{}).ForEach([&](VAddr hot_start, VAddr hot_end) {
         gpu_modified_ranges.ForEachInRange(
             hot_start, hot_end - hot_start, [&](VAddr start, VAddr end) {
                 const Buffer* arena = address_space[start >> ARENA_PAGE_BITS];
                 if (!arena || end > arena->cpu_addr + arena->size_bytes ||
+                    IsTransferPending(start, end - start) ||
                     total_size_bytes + (end - start) > MaxPrefetchBytes) {
                     return;
                 }
@@ -376,8 +425,8 @@ void BufferCache::ResolvePrefetchedReadbacks(u64 wait_tick) {
     }
 }
 
-void BufferCache::LandIslands(std::span<const PrefetchIsland> islands, const u8* data,
-                              RangeSet landed_pages) {
+void BufferCache::LandIslands(std::span<const PrefetchIsland> islands, const u8* data) {
+    RangeSet landed_pages;
     // Protection covers whole pages. A page is released once nothing on it is missing from
     // guest memory: neither newer GPU writes, nor data in copies that are still pending.
     const auto for_pages = [](VAddr start, VAddr end, auto&& func) {
@@ -397,12 +446,16 @@ void BufferCache::LandIslands(std::span<const PrefetchIsland> islands, const u8*
             });
         });
     }
-    for (const auto& prefetch : pending_prefetches) {
-        for (const auto& island : prefetch.islands) {
-            for_pages(island.addr, island.addr + island.size,
-                      [&](VAddr start, u64 size) { landed_pages.Subtract(start, size); });
+    const auto subtract_pending = [&](const auto& readbacks) {
+        for (const auto& readback : readbacks) {
+            for (const auto& island : readback.islands) {
+                for_pages(island.addr, island.addr + island.size,
+                          [&](VAddr start, u64 size) { landed_pages.Subtract(start, size); });
+            }
         }
-    }
+    };
+    subtract_pending(pending_prefetches);
+    subtract_pending(pending_transfers);
     landed_pages.ForEach([&](VAddr start, VAddr end) {
         memory_tracker->UnmarkRegionAsGpuModified(start, end - start, false);
     });
@@ -429,6 +482,10 @@ void BufferCache::TrackArenaWrite(VAddr device_addr, u64 size, u64 writer) {
             range_writers.Add(device_addr, size, writer);
         }
     }
+    if (has_hot_readbacks) {
+        hot_readback_ranges.ForEachInRange(
+            device_addr, size, [&](VAddr start, VAddr end) { hot_writes.Add(start, end - start); });
+    }
     if (!transfer_queue || size == 0) {
         return;
     }
@@ -451,73 +508,107 @@ u64 BufferCache::PendingWriteTick(VAddr device_addr, u64 size) {
     return 0;
 }
 
-bool BufferCache::DownloadPages(const Buffer* arena, VAddr page_start, VAddr page_end,
-                                VAddr window_start, VAddr window_end) {
+bool BufferCache::IsTransferPending(VAddr device_addr, u64 size) const {
+    return std::ranges::any_of(pending_transfers, [&](const PendingReadback& transfer) {
+        return std::ranges::any_of(transfer.islands, [&](const PrefetchIsland& island) {
+            return device_addr < island.addr + island.size && island.addr < device_addr + size;
+        });
+    });
+}
+
+void BufferCache::ResolveTransfers(VAddr wait_addr, u64 wait_size) {
+    for (size_t i = 0; i < pending_transfers.size();) {
+        const bool needed =
+            wait_size != 0 && std::ranges::any_of(pending_transfers[i].islands,
+                                                  [&](const PrefetchIsland& island) {
+                                                      return wait_addr < island.addr + island.size &&
+                                                             island.addr < wait_addr + wait_size;
+                                                  });
+        if (needed) {
+            transfer_queue->Wait(pending_transfers[i].tick);
+        } else if (!transfer_queue->IsFree(pending_transfers[i].tick)) {
+            ++i;
+            continue;
+        }
+        const auto transfer = std::move(pending_transfers[i]);
+        pending_transfers.erase(pending_transfers.begin() + i);
+        transfer.download.Invalidate();
+        LandIslands(transfer.islands, transfer.download.mapped);
+        staging_pool.FreeDeferred(transfer.download);
+    }
+}
+
+bool BufferCache::StartTransfer(VAddr device_addr, u64 size) {
     // Finish() waits for everything recorded so far, but the CPU mostly reads what the GPU wrote
     // long ago. The transfer queue can copy that while the graphics queue is busy.
-    // Arena binds are only waited for by the graphics queue.
-    if (!transfer_queue || !TransferReadbackEnabled() || !pending_binds.empty()) {
+    if (!transfer_queue || !TransferReadbackEnabled()) {
         return false;
     }
-
-    std::vector<PrefetchIsland> islands;
-    u64 total_size_bytes = 0;
-    const auto add_island = [&](VAddr start, u64 size) {
-        if (total_size_bytes + size > READBACK_BUFFER_SIZE) {
-            return false;
-        }
-        islands.push_back({arena, start, size, total_size_bytes});
-        total_size_bytes += Common::AlignUp(size, 64);
-        return true;
-    };
-
-    u64 wait_tick = 0;
-    bool fits = true;
-    gpu_modified_ranges.ForEachInRange(page_start, page_end - page_start,
-                                       [&](VAddr start, VAddr end) {
-                                           fits = fits && add_island(start, end - start);
-                                           wait_tick = std::max(
-                                               wait_tick, PendingWriteTick(start, end - start));
-                                       });
-    if (!fits) {
+    const auto* arena =
+        GetArena(device_addr >> block_shift, (device_addr + size - 1) >> block_shift);
+    if (!pending_binds.empty()) {
+        // Arena binds are only waited for by the graphics queue.
         return false;
+    }
+    const auto [window_start, window_end] = ReadWindow(arena, device_addr, size);
+    const VAddr page_start = PageManager::GetPageAddr(device_addr);
+    const VAddr page_end = PageManager::GetNextPageAddr(device_addr + size - 1);
+    if (FenceReadbackEnabled()) {
+        MarkHotWriters(page_start, page_end);
+        hot_readback_ranges.Add(window_start, window_end - window_start);
+        has_hot_readbacks = true;
+    }
+
+    PendingReadback transfer;
+    u64 total_size_bytes = 0;
+    u64 wait_tick = 0;
+    const auto add_island = [&](VAddr start, VAddr end) {
+        transfer.islands.push_back({arena, start, end - start, total_size_bytes});
+        total_size_bytes += Common::AlignUp(end - start, 64);
+    };
+    gpu_modified_ranges.ForEachInRange(
+        page_start, page_end - page_start, [&](VAddr start, VAddr end) {
+            add_island(start, end);
+            wait_tick = std::max(wait_tick, PendingWriteTick(start, end - start));
+        });
+    if (transfer.islands.empty()) {
+        // Nothing is missing from guest memory, stop trapping accesses.
+        memory_tracker->UnmarkRegionAsGpuModified(page_start, page_end - page_start, false);
+        return true;
     }
     const auto add_finished = [&](VAddr start, VAddr end) {
         if (PendingWriteTick(start, end - start) <= wait_tick &&
-            PrefetchTick(start, end - start) == 0) {
-            add_island(start, end - start);
+            PrefetchTick(start, end - start) == 0 && !IsTransferPending(start, end - start)) {
+            add_island(start, end);
         }
     };
-    if (!islands.empty()) {
-        gpu_modified_ranges.ForEachInRange(
-            window_start, page_start - std::min(window_start, page_start), add_finished);
-        gpu_modified_ranges.ForEachInRange(page_end, window_end - std::min(window_end, page_end),
-                                           add_finished);
-
-        boost::container::small_vector<vk::BufferCopy, 16> copies;
-        for (const auto& island : islands) {
-            copies.push_back(vk::BufferCopy{
-                .srcOffset = arena->Offset(island.addr),
-                .dstOffset = island.dst_offset,
-                .size = island.size,
-            });
-        }
-        if (wait_tick >= scheduler.CurrentTick()) {
-            scheduler.Flush();
-        }
-        // Waiting on the semaphore also makes the finished writes visible to the transfer queue.
-        const auto* work_semaphore = scheduler.GetWorkSemaphore();
-        transfer_queue->CopyBuffer(arena->Handle(), readback_buffer->Handle(), copies,
-                                   work_semaphore->Handle(),
-                                   std::max(wait_tick, work_semaphore->KnownGpuTick()));
-        readback_buffer->Invalidate(0, total_size_bytes);
-        for (const auto& island : islands) {
-            gpu_modified_ranges.Subtract(island.addr, island.size);
-        }
+    if (window_start < page_start) {
+        gpu_modified_ranges.ForEachInRange(window_start, page_start - window_start, add_finished);
     }
-    RangeSet requested_pages;
-    requested_pages.Add(page_start, page_end - page_start);
-    LandIslands(islands, readback_buffer->mapped_data.data(), std::move(requested_pages));
+    if (page_end < window_end) {
+        gpu_modified_ranges.ForEachInRange(page_end, window_end - page_end, add_finished);
+    }
+
+    transfer.download =
+        staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached, 16, true);
+    boost::container::small_vector<vk::BufferCopy, 16> copies;
+    for (const auto& island : transfer.islands) {
+        copies.push_back(vk::BufferCopy{
+            .srcOffset = arena->Offset(island.addr),
+            .dstOffset = transfer.download.offset + island.dst_offset,
+            .size = island.size,
+        });
+        gpu_modified_ranges.Subtract(island.addr, island.size);
+    }
+    if (wait_tick >= scheduler.CurrentTick()) {
+        scheduler.Flush();
+    }
+    // Waiting on the semaphore also makes the finished writes visible to the transfer queue.
+    const auto* work_semaphore = scheduler.GetWorkSemaphore();
+    transfer.tick = transfer_queue->CopyBuffer(
+        arena->Handle(), transfer.download.buffer->Handle(), copies, work_semaphore->Handle(),
+        std::max(wait_tick, work_semaphore->KnownGpuTick()));
+    pending_transfers.push_back(std::move(transfer));
     return true;
 }
 

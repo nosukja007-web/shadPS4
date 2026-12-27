@@ -105,6 +105,10 @@ public:
     /// Runs at every GPU fence (EOP / EOS / RELEASE_MEM): finishes pending image downloads and
     /// starts readback prefetches.
     void OnFence();
+    /// Resumes guest threads whose reads of GPU written memory have finished.
+    void ProcessPendingReads();
+    /// Command processor thread only.
+    [[nodiscard]] bool HasPendingReads() const;
 
     PipelineCache& GetPipelineCache() {
         return pipeline_cache;

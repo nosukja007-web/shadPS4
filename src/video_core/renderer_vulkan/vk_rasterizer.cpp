@@ -514,6 +514,14 @@ void Rasterizer::OnFence() {
     buffer_cache.PrefetchHotReadbacks();
 }
 
+void Rasterizer::ProcessPendingReads() {
+    buffer_cache.ProcessPendingReads();
+}
+
+bool Rasterizer::HasPendingReads() const {
+    return buffer_cache.HasPendingReads();
+}
+
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
     CPU_PROF(2, "BindResources");
     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||

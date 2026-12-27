@@ -15,26 +15,36 @@ TransferQueue::TransferQueue(const Instance& instance_)
     : instance{instance_}, semaphore{instance_} {
     const auto device = instance.GetDevice();
     const vk::CommandPoolCreateInfo pool_ci = {
-        .flags = vk::CommandPoolCreateFlagBits::eTransient,
+        .flags = vk::CommandPoolCreateFlagBits::eTransient |
+                 vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
         .queueFamilyIndex = instance.GetTransferQueueFamilyIndex(),
     };
     command_pool = Check<"create transfer command pool">(device.createCommandPoolUnique(pool_ci));
-    const vk::CommandBufferAllocateInfo alloc_info = {
-        .commandPool = *command_pool,
-        .level = vk::CommandBufferLevel::ePrimary,
-        .commandBufferCount = 1,
-    };
-    cmdbuf = Check<"allocate transfer command buffer">(device.allocateCommandBuffers(alloc_info))
-                 .front();
 }
 
-TransferQueue::~TransferQueue() = default;
+TransferQueue::~TransferQueue() {
+    if (!commands.empty()) {
+        Wait(commands.back().tick);
+    }
+}
 
-void TransferQueue::CopyBuffer(vk::Buffer src, vk::Buffer dst,
-                               std::span<const vk::BufferCopy> copies, vk::Semaphore wait_semaphore,
-                               u64 wait_value) {
-    // The previous copy has completed, as every call waits for its own.
-    Check(instance.GetDevice().resetCommandPool(*command_pool));
+u64 TransferQueue::CopyBuffer(vk::Buffer src, vk::Buffer dst,
+                              std::span<const vk::BufferCopy> copies, vk::Semaphore wait_semaphore,
+                              u64 wait_value) {
+    vk::CommandBuffer cmdbuf;
+    if (!commands.empty() && IsFree(commands.front().tick)) {
+        cmdbuf = commands.front().cmdbuf;
+        commands.pop_front();
+    } else {
+        const vk::CommandBufferAllocateInfo alloc_info = {
+            .commandPool = *command_pool,
+            .level = vk::CommandBufferLevel::ePrimary,
+            .commandBufferCount = 1,
+        };
+        cmdbuf = Check<"allocate transfer command buffer">(
+                     instance.GetDevice().allocateCommandBuffers(alloc_info))
+                     .front();
+    }
     Check(cmdbuf.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit}));
     cmdbuf.copyBuffer(src, dst, copies);
     const vk::MemoryBarrier host_barrier = {
@@ -73,7 +83,8 @@ void TransferQueue::CopyBuffer(vk::Buffer src, vk::Buffer dst,
         ASSERT_MSG(submit_result == vk::Result::eSuccess, "Transfer queue submit failed: {}",
                    vk::to_string(submit_result));
     }
-    semaphore.Wait(signal_value);
+    commands.push_back({cmdbuf, signal_value});
+    return signal_value;
 }
 
 } // namespace Vulkan

@@ -4,8 +4,10 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <mutex>
+#include <semaphore>
 #include <span>
 #include <unordered_set>
 #include <vector>
@@ -129,6 +131,13 @@ public:
     /// identifies the shader binding used, if any.
     void TrackArenaWrite(VAddr device_addr, u64 size, u64 writer = 0);
 
+    /// Finishes the reads of guest threads whose data has arrived. Command processor thread.
+    void ProcessPendingReads();
+
+    [[nodiscard]] bool HasPendingReads() const noexcept {
+        return !pending_reads.empty();
+    }
+
     /// Starts copying, at a GPU fence, the GPU-written memory that the CPU has been reading
     /// after fences, and applies earlier copies that have finished. Command processor thread.
     /// Returns true if a copy was queued.
@@ -186,10 +195,33 @@ private:
     /// Remembers which shader bindings wrote the pages being read back.
     void MarkHotWriters(VAddr page_start, VAddr page_end);
 
-    /// Reads back the pages, and whatever else in the window the GPU is done with, waiting only
-    /// for the commands that wrote them. Returns false if this is not possible.
-    bool DownloadPages(const Buffer* arena, VAddr page_start, VAddr page_end, VAddr window_start,
-                       VAddr window_end);
+    /// A guest thread waiting for GPU written memory.
+    struct ReadRequest {
+        VAddr device_addr;
+        u64 size;
+        bool is_write;
+        bool started{};
+        std::binary_semaphore done{0};
+    };
+
+    /// Advances the request without waiting for the GPU. Returns true once memory is up to date.
+    bool AdvanceRead(ReadRequest& request);
+
+    /// Reads back the memory, waiting for the GPU.
+    void ReadMemoryBlocking(VAddr device_addr, u64 size, bool is_write, bool async);
+
+    /// Range downloaded for a request, wider since GPU writes come as many small islands.
+    std::pair<VAddr, VAddr> ReadWindow(const Buffer* arena, VAddr device_addr, u64 size) const;
+
+    /// Starts copying the pages, and whatever else in the window the GPU is done with, waiting
+    /// only for the commands that wrote them. Returns false if this is not possible.
+    bool StartTransfer(VAddr device_addr, u64 size);
+
+    /// Writes finished transfers to guest memory. Waits for the ones overlapping the range first.
+    void ResolveTransfers(VAddr wait_addr = 0, u64 wait_size = 0);
+
+    /// Returns true if a transfer that has not been written to guest memory overlaps the range.
+    [[nodiscard]] bool IsTransferPending(VAddr device_addr, u64 size) const;
 
     /// Returns the tick of the last commands still running that write the range, or 0.
     u64 PendingWriteTick(VAddr device_addr, u64 size);
@@ -205,8 +237,7 @@ private:
     };
 
     /// Writes downloaded data to guest memory and unprotects the pages it completes.
-    void LandIslands(std::span<const PrefetchIsland> islands, const u8* data,
-                     RangeSet landed_pages = RangeSet{});
+    void LandIslands(std::span<const PrefetchIsland> islands, const u8* data);
 
     /// Writes finished prefetch copies to guest memory and unprotects them, except the parts
     /// the GPU wrote again since. Waits for the copies up to wait_tick first.
@@ -247,13 +278,18 @@ private:
     RangeSet hot_writes;
     bool has_hot_readbacks{};
     u64 hot_readback_fences{};
-    struct PendingPrefetch {
+    struct PendingReadback {
         u64 tick{};
         Vulkan::StagingBufferRef download{};
         std::vector<PrefetchIsland> islands;
     };
     /// Prefetch copies not yet written to guest memory, oldest first.
-    std::deque<PendingPrefetch> pending_prefetches;
+    std::deque<PendingReadback> pending_prefetches;
+    /// Copies on the transfer queue not yet written to guest memory. These never overlap each
+    /// other or the prefetches.
+    std::vector<PendingReadback> pending_transfers;
+    std::vector<ReadRequest*> pending_reads;
+    std::chrono::steady_clock::time_point last_read_poll{};
     struct ArenaWrites {
         u64 tick;
         RangeSet ranges;
@@ -261,7 +297,6 @@ private:
     /// Arena ranges written by commands that may not have finished, oldest first.
     std::deque<ArenaWrites> arena_writes;
     std::unique_ptr<Vulkan::TransferQueue> transfer_queue;
-    std::unique_ptr<Buffer> readback_buffer;
     /// GPU modified pages whose reads are not trapped for now (see ReleaseUnwrittenPage).
     std::vector<VAddr> released_pages;
 

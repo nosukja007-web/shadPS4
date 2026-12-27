@@ -203,6 +203,8 @@ private:
     Task ProcessCompute(std::span<const u32> acb, u32 vqid);
 
     void ProcessCommands();
+    /// Returns true if guest threads wait for a copy of GPU written memory to finish.
+    bool HasPendingReads() const;
     void ProcessCeQueue();
     void Process(std::stop_token stoken);
     /// Writes a fence label and/or raises its interrupt.

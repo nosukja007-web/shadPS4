@@ -141,6 +141,13 @@ void Liverpool::ProcessCommands() {
         callback();
         ++packets_processed;
     }
+    if (HasPendingReads()) {
+        rasterizer->ProcessPendingReads();
+    }
+}
+
+bool Liverpool::HasPendingReads() const {
+    return rasterizer && rasterizer->HasPendingReads();
 }
 
 bool Liverpool::TestWaitRegMem(const PM4CmdWaitRegMem* wait_reg_mem) {
@@ -211,7 +218,7 @@ void Liverpool::Process(std::stop_token stoken) {
         u64 round_start_packets = packets_processed;
         u32 idle_rounds = 0;
 
-        while ((num_submits || num_commands) && !stoken.stop_requested()) {
+        while ((num_submits || num_commands || HasPendingReads()) && !stoken.stop_requested()) {
             ProcessCommands();
             ProcessCeQueue();
 
@@ -957,7 +964,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     // back until the next flip. inFAMOUS Second Son waits on the CPU for a
                     // per-frame compute fence that used to be stuck behind this sleep.
                     const auto idle = [&] {
-                        return num_commands.load() == 0 &&
+                        return num_commands.load() == 0 && !HasPendingReads() &&
                                num_submits == mapped_queues[GfxQueueId].submits.size();
                     };
                     while (!wait_reg_mem->Test(regs.reg_array)) {
