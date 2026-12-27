@@ -916,12 +916,16 @@ void BufferCache::ReadEdgeImagePages(const Image& image) {
 
 void BufferCache::SynchronizeDmaBuffers() {
     fault_process_pending = true;
-    for (const auto& range : resident_ranges) {
-        const u64 page = range.start >> (ARENA_PAGE_BITS - block_shift);
-        const VAddr device_addr = range.start << block_shift;
-        const u64 size = (range.end - range.start) << block_shift;
-        SynchronizeMemory(address_space[page], device_addr, size, false, false);
-    }
+    memory_tracker->ForEachDirtyRegion([this](VAddr region) {
+        const u64 first_block = region >> block_shift;
+        const u64 end_block = (region + HIGHER_PAGE_SIZE) >> block_shift;
+        resident_ranges.ForEachInRange(first_block, end_block, [&](const Backing& range) {
+            const u64 start = std::max(range.start, first_block);
+            const u64 end = std::min(range.end, end_block);
+            SynchronizeMemory(address_space[region >> ARENA_PAGE_BITS], start << block_shift,
+                              static_cast<u32>((end - start) << block_shift), false, false);
+        });
+    });
 }
 
 const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
@@ -1017,6 +1021,8 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         backing.memory = device_memory;
         backing.offset = memory_offset >> block_shift;
         resident_ranges.Add(backing);
+        memory_tracker->MarkRegionAsDirty(range.start << block_shift,
+                                          (range.end - range.start) << block_shift);
 
         const auto& bind = binds->binds.emplace_back(vk::SparseMemoryBind{
             .resourceOffset = (range.start << block_shift) - arena->cpu_addr,

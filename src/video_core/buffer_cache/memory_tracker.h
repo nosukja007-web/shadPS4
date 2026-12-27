@@ -4,6 +4,9 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
 #include <deque>
 #include <vector>
 
@@ -53,6 +56,31 @@ public:
                 manager->template ChangeRegionState<StateOp::None, StateOp::Clear>(offset, size);
             }
         });
+        if (is_write) {
+            MarkRegionAsDirty(cpu_addr, size);
+        }
+    }
+
+    /// Makes the next ForEachDirtyRegion visit the higher pages of the range.
+    void MarkRegionAsDirty(VAddr cpu_addr, u64 size) noexcept {
+        const u64 last_page = (cpu_addr + size - 1) >> HIGHER_PAGE_BITS;
+        for (u64 page = cpu_addr >> HIGHER_PAGE_BITS; page <= last_page; ++page) {
+            // Not skipped when already set: this also orders the page state written before it.
+            dirty_regions[page / 64].fetch_or(u64{1} << (page % 64));
+        }
+    }
+
+    /// Calls 'func' with the address of each higher page the CPU may have modified since the last
+    /// call.
+    void ForEachDirtyRegion(auto&& func) {
+        for (u64 i = 0; i < dirty_regions.size(); ++i) {
+            if (dirty_regions[i].load(std::memory_order_relaxed) == 0) {
+                continue;
+            }
+            for (u64 word = dirty_regions[i].exchange(0); word != 0; word &= word - 1) {
+                func((i * 64 + std::countr_zero(word)) << HIGHER_PAGE_BITS);
+            }
+        }
     }
 
     /// Stops or resumes trapping CPU reads of a GPU modified page. Returns true if it changed.
@@ -71,6 +99,7 @@ public:
         IteratePages(cpu_addr, size, [](RegionManager* manager, u64 offset, u64 size) {
             manager->template ChangeRegionState<StateOp::Set, StateOp::None>(offset, size);
         });
+        MarkRegionAsDirty(cpu_addr, size);
     }
 
     /// Removes all protection from a page and ensures GPU data has been flushed if requested
@@ -90,6 +119,7 @@ public:
             should_flush |= modified;
             manager->Unlock(bounds);
         });
+        MarkRegionAsDirty(cpu_addr, size);
         if (should_flush) {
             on_flush();
         }
@@ -177,6 +207,7 @@ private:
     std::deque<std::array<RegionManager, MANAGER_POOL_SIZE>> manager_pool;
     std::vector<RegionManager*> free_managers;
     std::array<RegionManager*, NUM_HIGH_PAGES> top_tier{};
+    std::array<std::atomic<u64>, NUM_HIGH_PAGES / 64> dirty_regions{};
 };
 
 } // namespace VideoCore
