@@ -202,6 +202,8 @@ private:
         u64 offset;
         u32 size;
         vk::AccessFlags2 src_access;
+        /// Identifies the shader binding that writes the buffer.
+        u64 writer = 0;
     };
     std::vector<BoundBuffer> bound_buffers;
     std::vector<VideoCore::ImageId> bound_images;

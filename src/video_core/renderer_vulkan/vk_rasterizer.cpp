@@ -8,6 +8,7 @@
 
 #include "common/cpu_prof.h"
 #include "common/debug.h"
+#include "common/hash.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
@@ -703,14 +704,14 @@ void Rasterizer::ResetBindings(bool is_compute) {
     for (auto& image_id : bound_images) {
         texture_cache.GetImage(image_id).binding = {};
     }
-    for (const auto [buffer, offset, size, src_access] : bound_buffers) {
+    for (const auto [buffer, offset, size, src_access, writer] : bound_buffers) {
         const auto dst_stage = is_compute ? vk::PipelineStageFlagBits2::eComputeShader
                                           : vk::PipelineStageFlagBits2::eAllGraphics;
         runtime.AccessBuffer(buffer, offset, size, dst_stage, src_access);
         if (src_access & (vk::AccessFlagBits2::eShaderWrite |
                           vk::AccessFlagBits2::eTransformFeedbackWriteEXT)) {
             // Binding other resources may have submitted the commands recorded before this one.
-            buffer_cache.TrackArenaWrite(buffer->CpuAddr() + offset, size);
+            buffer_cache.TrackArenaWrite(buffer->CpuAddr() + offset, size, writer);
         }
     }
     bound_images.clear();
@@ -942,7 +943,12 @@ void Rasterizer::BindDynamicBuffers(const Shader::Info& stage) {
             const auto [buffer, offset] =
                 buffer_cache.ObtainBuffer(vsharp.base_address, size, flags);
             needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
-            bound_buffers.emplace_back(buffer, offset, size, access);
+            const u64 writer =
+                desc.is_written
+                    ? HashCombine(stage.pgm_hash, Shader::NUM_BUFFERS +
+                                                      u64(&desc - stage.dynamic_buffers.data()))
+                    : 0;
+            bound_buffers.emplace_back(buffer, offset, size, access, writer);
             if (desc.is_written) {
                 texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
             }
@@ -1121,7 +1127,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 }
                 push_data.AddOffset(binding.buffer, adjust);
                 buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
-                bound_buffers.emplace_back(buffer, offset, size, src_access);
+                const u64 writer =
+                    desc.is_written ? HashCombine(stage.pgm_hash, u64(&desc - stage.buffers.data()))
+                                    : 0;
+                bound_buffers.emplace_back(buffer, offset, size, src_access, writer);
                 if (desc.is_written) {
                     // Raw storage-buffer writes can also make an aliased cached image stale.
                     texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);

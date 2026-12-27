@@ -7,6 +7,7 @@
 #include <deque>
 #include <mutex>
 #include <span>
+#include <unordered_set>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 
@@ -124,8 +125,9 @@ public:
     /// IsRegionGpuModified this is exact to the byte. Command processor thread only.
     [[nodiscard]] bool HasUnreadGpuData(VAddr device_addr, u64 size) const;
 
-    /// Records that the commands being recorded write the range of the arena.
-    void TrackArenaWrite(VAddr device_addr, u64 size);
+    /// Records that the commands being recorded write the range of the arena. The writer
+    /// identifies the shader binding used, if any.
+    void TrackArenaWrite(VAddr device_addr, u64 size, u64 writer = 0);
 
     /// Starts copying, at a GPU fence, the GPU-written memory that the CPU has been reading
     /// after fences, and applies earlier copies that have finished. Command processor thread.
@@ -181,6 +183,9 @@ private:
 
     void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size, bool async);
 
+    /// Remembers which shader bindings wrote the pages being read back.
+    void MarkHotWriters(VAddr page_start, VAddr page_end);
+
     /// Reads back the pages, and whatever else in the window the GPU is done with, waiting only
     /// for the commands that wrote them. Returns false if this is not possible.
     bool DownloadPages(const Buffer* arena, VAddr page_start, VAddr page_end, VAddr window_start,
@@ -235,6 +240,11 @@ private:
     /// PrefetchHotReadbacks). Forgotten every HotReadbackLifetime fences so it follows the
     /// game's current working set.
     RangeSet hot_readback_ranges;
+    /// Shader binding that last wrote each range, and the ones whose results were read back. What
+    /// those write is prefetched wherever they write it, as games keep moving to new memory.
+    RangeMap<u64> range_writers;
+    std::unordered_set<u64> hot_writers;
+    RangeSet hot_writes;
     bool has_hot_readbacks{};
     u64 hot_readback_fences{};
     struct PendingPrefetch {

@@ -165,6 +165,9 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
             }
             return;
         }
+        if (FenceReadbackEnabled()) {
+            MarkHotWriters(page_start, page_end);
+        }
         const u32 first_block = device_addr >> block_shift;
         const u32 last_block = (device_addr + size - 1) >> block_shift;
         const auto* arena = GetArena(first_block, last_block);
@@ -302,6 +305,9 @@ bool BufferCache::PrefetchHotReadbacks() {
     if (++hot_readback_fences >= HotReadbackLifetime) {
         hot_readback_fences = 0;
         hot_readback_ranges.Clear();
+        range_writers.Clear();
+        hot_writers.clear();
+        hot_writes.Clear();
         has_hot_readbacks = false;
         return false;
     }
@@ -310,7 +316,10 @@ bool BufferCache::PrefetchHotReadbacks() {
     constexpr u64 MaxPrefetchBytes = 64_MB;
     PendingPrefetch prefetch;
     u64 total_size_bytes = 0;
-    hot_readback_ranges.ForEach([&](VAddr hot_start, VAddr hot_end) {
+    RangeSet hot_ranges = std::exchange(hot_writes, RangeSet{});
+    hot_readback_ranges.ForEach(
+        [&](VAddr start, VAddr end) { hot_ranges.Add(start, end - start); });
+    hot_ranges.ForEach([&](VAddr hot_start, VAddr hot_end) {
         gpu_modified_ranges.ForEachInRange(
             hot_start, hot_end - hot_start, [&](VAddr start, VAddr end) {
                 const Buffer* arena = address_space[start >> ARENA_PAGE_BITS];
@@ -399,7 +408,27 @@ void BufferCache::LandIslands(std::span<const PrefetchIsland> islands, const u8*
     });
 }
 
-void BufferCache::TrackArenaWrite(VAddr device_addr, u64 size) {
+void BufferCache::MarkHotWriters(VAddr page_start, VAddr page_end) {
+    gpu_modified_ranges.ForEachInRange(
+        page_start, page_end - page_start, [&](VAddr start, VAddr end) {
+            range_writers.ForEachInRange(start, end - start, [&](VAddr, VAddr, u64 writer) {
+                hot_writers.insert(writer);
+                has_hot_readbacks = true;
+            });
+        });
+}
+
+void BufferCache::TrackArenaWrite(VAddr device_addr, u64 size, u64 writer) {
+    // Bindings are often much larger than what is written, leave those to the fault path.
+    constexpr u64 MaxHotWriteSize = 1_MB;
+    if (writer != 0 && size != 0 && size <= MaxHotWriteSize && FenceReadbackEnabled()) {
+        if (hot_writers.contains(writer)) {
+            hot_writes.Add(device_addr, size);
+        } else {
+            range_writers.Subtract(device_addr, size);
+            range_writers.Add(device_addr, size, writer);
+        }
+    }
     if (!transfer_queue || size == 0) {
         return;
     }
