@@ -1835,7 +1835,12 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
 
 void Rasterizer::WriteMemory(void* address, const void* data, u32 size) {
     const VAddr addr = std::bit_cast<VAddr>(address);
-    if (size != 0 && IsMapped(addr, size) && buffer_cache.InlineWrite(addr, data, size)) {
+    if (size == 0 || !IsMapped(addr, size)) {
+        // Labels can also be in host memory.
+        std::memcpy(address, data, size);
+        return;
+    }
+    if (buffer_cache.InlineWrite(addr, data, size)) {
         texture_cache.InvalidateMemory(addr, size);
         return;
     }
