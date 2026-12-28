@@ -40,12 +40,12 @@ s32 AjmContext::BatchCancel(const u32 batch_id) {
         batch = *p_batch;
     }
 
-    if (batch->processed) {
-        return ORBIS_OK;
+    // Either the worker claims the batch or it gets canceled, never both. The worker skips canceled
+    // batches, so anyone waiting on it (now or later) has to be woken up from here.
+    auto expected = AjmBatchState::Queued;
+    if (batch->state.compare_exchange_strong(expected, AjmBatchState::Canceled)) {
+        batch->finished.release();
     }
-
-    bool expected = false;
-    batch->canceled.compare_exchange_strong(expected, true);
     return ORBIS_OK;
 }
 
@@ -64,9 +64,11 @@ void AjmContext::WorkerThread(std::stop_token stop) {
     Common::SetCurrentThreadName("shadPS4:AjmWorker");
     while (!stop.stop_requested()) {
         auto batch = batch_queue.PopWait(stop);
-        if (batch != nullptr && !batch->canceled) {
-            bool expected = false;
-            batch->processed.compare_exchange_strong(expected, true);
+        if (batch == nullptr) {
+            continue;
+        }
+        auto expected = AjmBatchState::Queued;
+        if (batch->state.compare_exchange_strong(expected, AjmBatchState::Processed)) {
             ProcessBatch(batch->id, batch->jobs);
             batch->finished.release();
         }
@@ -123,7 +125,7 @@ s32 AjmContext::BatchWait(const u32 batch_id, const u32 timeout, AjmBatchError* 
         batches.Destroy(batch_id);
     }
 
-    if (batch->canceled) {
+    if (batch->state == AjmBatchState::Canceled) {
         return ORBIS_AJM_ERROR_CANCELLED;
     }
 
@@ -138,6 +140,10 @@ int AjmContext::BatchStartBuffer(u8* p_batch, u32 batch_size, const int priority
     }
 
     const auto batch_info = AjmBatch::FromBatchBuffer({p_batch, batch_size});
+    if (batch_info->jobs.empty()) {
+        // Never reaches the worker and finishes immediately, so it must not be cancelable.
+        batch_info->state = AjmBatchState::Processed;
+    }
     std::optional<u32> batch_id;
     {
         std::unique_lock guard(batches_mutex);
