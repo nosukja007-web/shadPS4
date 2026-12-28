@@ -236,8 +236,10 @@ private:
         u64 dst_offset;
     };
 
+    struct PendingReadback;
+
     /// Writes downloaded data to guest memory and unprotects the pages it completes.
-    void LandIslands(std::span<const PrefetchIsland> islands, const u8* data);
+    void LandIslands(const PendingReadback& readback);
 
     /// Writes finished prefetch copies to guest memory and unprotects them, except the parts
     /// the GPU wrote again since. Waits for the copies up to wait_tick first.
@@ -282,6 +284,8 @@ private:
         u64 tick{};
         Vulkan::StagingBufferRef download{};
         std::vector<PrefetchIsland> islands;
+        /// Written by command packets after the copy was made.
+        RangeSet newer_writes;
     };
     /// Prefetch copies not yet written to guest memory, oldest first.
     std::deque<PendingReadback> pending_prefetches;

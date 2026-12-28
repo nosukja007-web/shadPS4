@@ -270,10 +270,8 @@ u64 BufferCache::PrefetchTick(VAddr device_addr, u64 size) const {
 }
 
 bool BufferCache::InlineWrite(VAddr device_addr, const void* data, u32 size) {
-    // With a CPU modified page the arena copy is stale and gets uploaded before its next use. A
-    // pending prefetch would overwrite the data in guest memory when it lands.
-    if (!IsRegionGpuModified(device_addr, size) || IsRegionCpuModified(device_addr, size) ||
-        PrefetchTick(device_addr, size) != 0 || IsTransferPending(device_addr, size)) {
+    // With a CPU modified page the arena copy is stale and gets uploaded before its next use.
+    if (!IsRegionGpuModified(device_addr, size) || IsRegionCpuModified(device_addr, size)) {
         return false;
     }
     const auto* arena =
@@ -281,6 +279,12 @@ bool BufferCache::InlineWrite(VAddr device_addr, const void* data, u32 size) {
     if (!memory->TryWriteBacking(std::bit_cast<void*>(device_addr), data, size)) {
         return false;
     }
+    // Copies on their way to guest memory were made before this write.
+    const auto add_newer_write = [&](PendingReadback& readback) {
+        readback.newer_writes.Add(device_addr, size);
+    };
+    std::ranges::for_each(pending_prefetches, add_newer_write);
+    std::ranges::for_each(pending_transfers, add_newer_write);
     const vk::BufferCopy copy = {
         .srcOffset = stream_buffer.Copy(data, size, 4),
         .dstOffset = arena->Offset(device_addr),
@@ -429,12 +433,13 @@ void BufferCache::ResolvePrefetchedReadbacks(u64 wait_tick) {
         const auto prefetch = std::move(pending_prefetches.front());
         pending_prefetches.pop_front();
         prefetch.download.Invalidate();
-        LandIslands(prefetch.islands, prefetch.download.mapped);
+        LandIslands(prefetch);
         staging_pool.FreeDeferred(prefetch.download);
     }
 }
 
-void BufferCache::LandIslands(std::span<const PrefetchIsland> islands, const u8* data) {
+void BufferCache::LandIslands(const PendingReadback& readback) {
+    const auto& islands = readback.islands;
     RangeSet landed_pages;
     // Protection covers whole pages. A page is released once nothing on it is missing from
     // guest memory: neither newer GPU writes, nor data in copies that are still pending.
@@ -443,8 +448,10 @@ void BufferCache::LandIslands(std::span<const PrefetchIsland> islands, const u8*
         func(page_start, Common::AlignUp(end, BYTES_PER_PAGE) - page_start);
     };
     for (const auto& island : islands) {
-        memory->TryWriteBacking(std::bit_cast<u8*>(island.addr), data + island.dst_offset,
-                                island.size);
+        const u8* data = readback.download.mapped + island.dst_offset;
+        readback.newer_writes.ForEachNotInRange(island.addr, island.size, [&](VAddr start, u64 n) {
+            memory->TryWriteBacking(std::bit_cast<u8*>(start), data + (start - island.addr), n);
+        });
         for_pages(island.addr, island.addr + island.size,
                   [&](VAddr start, u64 size) { landed_pages.Add(start, size); });
     }
@@ -456,8 +463,8 @@ void BufferCache::LandIslands(std::span<const PrefetchIsland> islands, const u8*
         });
     }
     const auto subtract_pending = [&](const auto& readbacks) {
-        for (const auto& readback : readbacks) {
-            for (const auto& island : readback.islands) {
+        for (const auto& pending : readbacks) {
+            for (const auto& island : pending.islands) {
                 for_pages(island.addr, island.addr + island.size,
                           [&](VAddr start, u64 size) { landed_pages.Subtract(start, size); });
             }
@@ -542,7 +549,7 @@ void BufferCache::ResolveTransfers(VAddr wait_addr, u64 wait_size) {
         const auto transfer = std::move(pending_transfers[i]);
         pending_transfers.erase(pending_transfers.begin() + i);
         transfer.download.Invalidate();
-        LandIslands(transfer.islands, transfer.download.mapped);
+        LandIslands(transfer);
         staging_pool.FreeDeferred(transfer.download);
     }
 }

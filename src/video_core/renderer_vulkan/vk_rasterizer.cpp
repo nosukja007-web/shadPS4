@@ -1839,7 +1839,11 @@ void Rasterizer::WriteMemory(void* address, const void* data, u32 size) {
         texture_cache.InvalidateMemory(addr, size);
         return;
     }
-    std::memcpy(address, data, size);
+    // Does what the page fault of a plain store would do.
+    InvalidateMemory(addr, size, /*assume_locks=*/true);
+    if (!memory->TryWriteBacking(address, data, size)) {
+        std::memcpy(address, data, size);
+    }
 }
 
 static u64 ShaderCodeSize(VAddr code_addr, u64 max_size) {

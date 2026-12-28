@@ -173,16 +173,12 @@ void Liverpool::IdleBackoff(u32 idle_rounds) {
 }
 
 void Liverpool::SignalFenceWrite(void* address, u64 data, u32 num_bytes,
-                                 std::optional<Platform::InterruptId> irq, bool tracked) {
+                                 std::optional<Platform::InterruptId> irq) {
     if (num_bytes != 0) {
-        if (tracked) {
-            // A plain store goes through page tracking, so caches that hold this memory
-            // (e.g. a shader reading the label) see the new value.
-            if (rasterizer) {
-                rasterizer->WriteMemory(address, &data, num_bytes);
-            } else {
-                std::memcpy(address, &data, num_bytes);
-            }
+        if (rasterizer) {
+            // The buffer cache has to know about the new value. Otherwise a readback of a large
+            // buffer that covers the label brings the old one back.
+            rasterizer->WriteMemory(address, &data, num_bytes);
         } else {
             ASSERT(Core::Memory::Instance()->TryWriteBacking(address, &data, num_bytes));
         }
@@ -1376,8 +1372,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             SignalFenceWrite(release_address, release_data, release_bytes,
                              release_irq ? std::optional{static_cast<Platform::InterruptId>(
                                                queue.pipe_id)}
-                                         : std::nullopt,
-                             /*tracked=*/true);
+                                         : std::nullopt);
             break;
         }
         case PM4ItOpcode::EventWrite: {

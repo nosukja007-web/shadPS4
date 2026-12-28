@@ -209,7 +209,7 @@ private:
     void Process(std::stop_token stoken);
     /// Writes a fence label and/or raises its interrupt.
     void SignalFenceWrite(void* address, u64 data, u32 num_bytes,
-                          std::optional<Platform::InterruptId> irq, bool tracked = false);
+                          std::optional<Platform::InterruptId> irq);
     /// Tests a WAIT_REG_MEM condition, fetching GPU-written memory first.
     bool TestWaitRegMem(const PM4CmdWaitRegMem* wait_reg_mem);
     /// Gives the core up while every queue waits on the CPU.
