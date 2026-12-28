@@ -6,7 +6,9 @@
 #include <set>
 #include <unordered_set>
 
+#include <xxhash.h>
 #include "common/cpu_prof.h"
+
 #include "common/debug.h"
 #include "common/hash.h"
 #include "core/debug_state.h"
@@ -1840,6 +1842,20 @@ void Rasterizer::WriteMemory(void* address, const void* data, u32 size) {
     std::memcpy(address, data, size);
 }
 
+static u64 ShaderCodeSize(VAddr code_addr, u64 max_size) {
+    const auto* code = reinterpret_cast<const u32*>(code_addr);
+    if (code[0] != AmdGpu::TokenMovVccHi) {
+        return 0;
+    }
+    const u64 info_off = (static_cast<u64>(code[1]) + 1) * 2 * sizeof(u32);
+    if (info_off + sizeof(AmdGpu::BinaryInfo) > max_size) {
+        return 0;
+    }
+    const auto* info = reinterpret_cast<const AmdGpu::BinaryInfo*>(code_addr + info_off);
+    const u64 code_size = info->Valid() ? std::min<u64>(info->length, max_size) : 0;
+    return std::max<u64>(code_size, info_off + sizeof(AmdGpu::BinaryInfo));
+}
+
 void Rasterizer::SyncShaderCode(VAddr code_addr) {
     // Some games (e.g. Horizon Zero Dawn) copy shader programs into place with the GPU (DMA).
     // Without precise readbacks guest memory still holds the old bytes, so the recompiler would
@@ -1852,24 +1868,37 @@ void Rasterizer::SyncShaderCode(VAddr code_addr) {
     u64 size = ProbeSize;
     if (!buffer_cache.HasUnreadGpuData(code_addr, ProbeSize)) {
         // The start is current; check the rest of the program as described by its header.
-        const auto* code = reinterpret_cast<const u32*>(code_addr);
-        if (code[0] != AmdGpu::TokenMovVccHi) {
-            return;
-        }
-        const u64 info_off = (static_cast<u64>(code[1]) + 1) * 2 * sizeof(u32);
-        if (info_off + sizeof(AmdGpu::BinaryInfo) > MaxCodeSize) {
-            return;
-        }
-        const auto* info = reinterpret_cast<const AmdGpu::BinaryInfo*>(code_addr + info_off);
-        const u64 code_size = info->Valid() ? std::min<u64>(info->length, MaxCodeSize) : 0;
-        size = std::max<u64>(code_size, info_off + sizeof(AmdGpu::BinaryInfo));
-        if (!IsMapped(code_addr, size) || !buffer_cache.HasUnreadGpuData(code_addr, size)) {
+        size = ShaderCodeSize(code_addr, MaxCodeSize);
+        if (size == 0 || !IsMapped(code_addr, size) ||
+            !buffer_cache.HasUnreadGpuData(code_addr, size)) {
             return;
         }
     } else {
         size = IsMapped(code_addr, MaxCodeSize) ? MaxCodeSize : ProbeSize;
     }
+
+    // Other games bind most of their memory as one writable buffer, which makes all programs in it
+    // look written over and over. Check programs that never change less and less often.
+    constexpr u32 MinUnchangedReads = 8;
+    constexpr auto MinInterval = std::chrono::milliseconds{1};
+    constexpr auto MaxInterval = std::chrono::milliseconds{1000};
+    const auto now = std::chrono::steady_clock::now();
+    auto& check = shader_code_checks[code_addr];
+    if (check.unchanged_reads >= MinUnchangedReads && now < check.next_read) {
+        return;
+    }
     buffer_cache.ReadMemory(code_addr, size, false, false, /*assume_locks=*/true);
+
+    const u64 code_size = ShaderCodeSize(code_addr, size);
+    const u64 hash = XXH3_64bits(reinterpret_cast<const void*>(code_addr), code_size);
+    if (code_size == 0 || hash != check.hash) {
+        check = {.hash = hash};
+        return;
+    }
+    if (++check.unchanged_reads >= MinUnchangedReads) {
+        check.interval = std::clamp(check.interval * 2, MinInterval, MaxInterval);
+        check.next_read = now + check.interval;
+    }
 }
 
 void Rasterizer::SyncGraphicsShaderCode() {

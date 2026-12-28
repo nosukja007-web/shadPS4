@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <optional>
 #include <unordered_map>
 #include "common/recursive_lock.h"
@@ -230,6 +231,15 @@ private:
 
     bool attachment_feedback_loop{};
     bool needs_barrier{};
+
+    struct ShaderCodeCheck {
+        u64 hash{};
+        u32 unchanged_reads{};
+        std::chrono::milliseconds interval{};
+        std::chrono::steady_clock::time_point next_read{};
+    };
+    /// GPU written programs that were read back, by address (see SyncShaderCode).
+    std::unordered_map<VAddr, ShaderCodeCheck> shader_code_checks;
     u32 render_scale{1}; ///< Host resolution multiplier of the current render pass attachments.
     /// Depth clear limited to the clearing draw's area, recorded once the pass has begun.
     std::optional<vk::ClearRect> pending_depth_clear{};
