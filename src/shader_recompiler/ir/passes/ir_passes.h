@@ -8,6 +8,7 @@
 #include "shader_recompiler/ir/program.h"
 
 namespace Shader {
+struct Pools;
 struct Profile;
 void InjectClipDistanceAttributes(IR::Program& program, RuntimeInfo& runtime_info);
 } // namespace Shader
@@ -37,10 +38,13 @@ void RingAccessElimination(const IR::Program& program, const RuntimeInfo& runtim
 void TessellationPreprocess(IR::Program& program, RuntimeInfo& runtime_info);
 void HullShaderTransform(IR::Program& program, const RuntimeInfo& runtime_info);
 void DomainShaderTransform(const IR::Program& program, const RuntimeInfo& runtime_info);
+void SharedMemoryAtomicPass(IR::Program& program);
 void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_info,
                              const Profile& profile);
 void SharedMemorySimplifyPass(IR::Program& program, const Profile& profile);
 void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_info,
                                const Profile& profile);
+void SplitDivergentGuardPass(IR::Program& program, Pools& pools, const RuntimeInfo& runtime_info,
+                             const Profile& profile);
 
 } // namespace Shader::Optimization
