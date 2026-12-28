@@ -48,11 +48,16 @@ struct AjmJob {
     Output output;
 };
 
+enum class AjmBatchState : u8 {
+    Queued,    ///< Waiting for the worker; can still be canceled.
+    Processed, ///< Claimed by the worker (or empty); can no longer be canceled.
+    Canceled,  ///< Canceled before the worker claimed it; will never be executed.
+};
+
 struct AjmBatch {
     u32 id{};
     std::atomic_bool waiting{};
-    std::atomic_bool canceled{};
-    std::atomic_bool processed{};
+    std::atomic<AjmBatchState> state{AjmBatchState::Queued};
     std::binary_semaphore finished{0};
     boost::container::small_vector<AjmJob, 16> jobs;
 
